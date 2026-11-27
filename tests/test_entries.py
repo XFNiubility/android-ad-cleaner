@@ -14,8 +14,7 @@ import types
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tool"))
@@ -24,6 +23,8 @@ sys.path.insert(0, str(ROOT / "tests"))
 import adb_link  # noqa: E402
 import chan_fast  # noqa: E402
 import entries  # noqa: E402
+import entries_family  # noqa: E402
+import family  # noqa: E402
 import fast  # noqa: E402
 import fixtures  # noqa: E402
 import recipe_meta  # noqa: E402
@@ -35,6 +36,7 @@ import row  # noqa: E402
 from fast import ScreenLocked  # noqa: E402
 from row import icon_hit  # noqa: E402
 from fixtures import (EMPTY_PAGE, Clock, clocked, fake_phone, load_recipe,  # noqa: E402
+                      shell_result,
                       phone_mock, phone_stub, stub)
 
 DOCS = "\n".join(p.read_text(encoding="utf-8") for p in (ROOT / "docs" / "清单").glob("*.md")
@@ -71,22 +73,23 @@ class SourceTest(unittest.TestCase):
 
     def test_every_entry_has_a_source(self):
         used = entries.used_by(RECIPES)
-        for fam, groups in entries.ENTRIES.items():
-            for name, e in groups.items():
-                self.assertTrue(e.menu, f"{fam}·{name} 缺菜单路径")
-                for d in e.direct:
-                    if d.action:
-                        self.assertTrue(d.activity, f"{fam}·{name} 的 Intent 档缺落点页面")
-                        self.assertTrue(("intent", d.action, d.pkg) in used
-                                        or (d.action in DOCS and d.pkg in DOCS),
-                                        f"{fam}·{name} 的 Intent 入口 {d.action}（{d.pkg}）没有出处")
-                        continue
-                    key = ("direct", d.pkg, entries.full(d.pkg, d.activity))
-                    self.assertTrue(key in used or d.activity.lstrip(".") in DOCS,
-                                    f"{fam}·{name} 直达 {key} 没有出处")
-                for s in e.search:
-                    self.assertTrue(("search", s.keyword, s.result) in used or f"搜索「{s.keyword}」" in DOCS
-                                    or f"搜「{s.keyword}」" in DOCS, f"{fam}·{name} 搜索「{s.keyword}」没有出处")
+        for case in entries_family.CASES:
+            fam, name = case["family"], case["group"]
+            e = entries.ENTRIES[fam][name]
+            self.assertTrue(e.menu, f"{fam}·{name} 缺菜单路径")
+            for d in e.direct:
+                if d.action:
+                    self.assertTrue(d.activity, f"{fam}·{name} 的 Intent 档缺落点页面")
+                    self.assertTrue(("intent", d.action, d.pkg) in used
+                                    or (d.action in DOCS and d.pkg in DOCS),
+                                    f"{fam}·{name} 的 Intent 入口 {d.action}（{d.pkg}）没有出处")
+                    continue
+                key = ("direct", d.pkg, entries.full(d.pkg, d.activity))
+                self.assertTrue(key in used or d.activity.lstrip(".") in DOCS,
+                                f"{fam}·{name} 直达 {key} 没有出处")
+            for s in e.search:
+                self.assertTrue(("search", s.keyword, s.result) in used or f"搜索「{s.keyword}」" in DOCS
+                                or f"搜「{s.keyword}」" in DOCS, f"{fam}·{name} 搜索「{s.keyword}」没有出处")
 
     def test_every_brand_in_recipes_has_a_family_table(self):
         """脚本里出现过的品牌都要查得到。三星进目录时就是漏了这一步（#605）。"""
@@ -112,6 +115,24 @@ class SourceTest(unittest.TestCase):
         self.assertIsNotNone(entries.lookup("REDMI", "系统广告"))
         self.assertIsNone(entries.lookup("google", "系统广告"))
 
+    def test_unknown_or_missing_brand_has_no_family(self):
+        """认不出的品牌（含空串与 None）返回空串：返回 None 会让调用方在 `in ENTRIES` 上崩。"""
+        self.assertEqual(entries.family("google"), "")
+        self.assertEqual(entries.family(""), "")
+        self.assertEqual(entries.family(None), "")
+
+    def test_freeme_family_collects_coolpad_and_5g(self):
+        """#1293：酷派 CPDAY3 读 `coolpad`、#455 那台读 `5G`，两台 `ro.build.freeme.label` 一致，同属卓易系。"""
+        self.assertEqual(entries.family("coolpad"), "freeme")
+        self.assertEqual(entries.family("5G"), "freeme")
+        # 家族名本身也要认：否则 recipes/freeme/ 被 scan_dir 的家族过滤静默丢掉，词库永远空。
+        self.assertEqual(entries.family("freeme"), "freeme")
+        e = entries.lookup("coolpad", "安全管家")
+        self.assertIsNotNone(e)
+        self.assertEqual(entries.source_key(e.direct[0]),
+                         ("direct", "com.freeme.secureguard",
+                          "com.zhuoyi.security.lite.SC_SettingActivity"))
+
     def test_used_by_reads_variable_packages(self):
         """honor-WKL-AN20 写的是 p.start(package, ".X")：只认字面量会把这台机漏掉。"""
         used = entries.used_by(RECIPES)
@@ -134,6 +155,51 @@ class SourceTest(unittest.TestCase):
         self.assertNotIn("PMX110", used[browser])  # PMX110 的浏览器走裸 `-n`，不是这个 Intent
         self.assertIn(("intent", "oppo.intent.action.APP_SETTINGS", "com.heytap.themestore"),
                       used)                        # 字面量：PKH110
+
+    def test_catalog_data_entry_facts_no_longer_need_the_am_start_regexes(self):
+        """catalog 数据里的拉起形状由 `start` op 提供（#1478）：把两条回读正则打死，数据派生的入口不变。
+
+        只扫数据、不带同目录 `<型号>.py` 例外：那批手写脚本与 `recipe_lib` 实现里的 `am start` 串
+        仍是正则的活（没有结构化形态），删了会整行丢掉「用过的机型」。这条钉的是数据这一侧——
+        哪天有人把 `am start` 写回 `shell` 串，`_AM_PAGE` / `_AM_INTENT` 一停摆就红。
+        """
+        data = {path.relative_to(ROOT / "recipes").as_posix():
+                recipe_source.scan_catalog(tomllib.loads(path.read_text(encoding="utf-8")))
+                for path in sorted((ROOT / "recipes").glob("*/*/*.toml"))}
+
+        def derived():
+            found = {}
+            for rel, item in data.items():
+                entries._scan_entries(item, rel.split("/")[1], found)
+            return found
+
+        before = derived()
+        # 不空转：`-n` 直达与公开 Intent 两档都得真在，否则下面的「一样」是两份空的
+        self.assertIn(("direct", "com.android.settings",
+                       "com.android.settings.ad.AdServiceSettings"), before)
+        self.assertIn(("intent", "oppo.intent.action.APP_SETTINGS",
+                       "com.heytap.themestore"), before)
+        with patch.object(entries, "_AM_PAGE", re.compile(r"(?!)")), \
+                patch.object(entries, "_AM_INTENT", re.compile(r"(?!)")):
+            self.assertEqual(derived(), before)
+
+    def test_a_start_op_with_action_and_package_is_a_public_intent(self):
+        """`start` op 的 `action` + `pkg` 在事实层是一个公开 Intent 入口（#1478）。
+
+        不写这条路，入口速查就得继续从生成的源码里正则回读 `-a … -p …`。
+        """
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            model = Path(d) / "brand" / "model"
+            model.mkdir(parents=True)
+            (model / "model.toml").write_text(
+                '[[segment]]\nname = "a"\nops = [{kind = "start",'
+                ' action = "oppo.intent.action.APP_SETTINGS", pkg = "com.example.store"},'
+                ' {kind = "start", action = "android.settings.SETTINGS"}]\n',
+                encoding="utf-8")
+            self.assertEqual(entries.used_by(d),
+                             {("intent", "oppo.intent.action.APP_SETTINGS",
+                               "com.example.store"): {"model"}})
 
     def test_markdown_shows_the_public_intent_and_its_models(self):
         doc = entries.markdown(RECIPES)
@@ -172,6 +238,82 @@ class SourceTest(unittest.TestCase):
 
 
 
+    def _one_script(self, src, brand="oppo", model="T1"):
+        """临时 recipes 目录里只有一份脚本：`<家族>/<型号>/recipe.py`。"""
+        import textwrap
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        folder = Path(tmp.name) / brand / model
+        folder.mkdir(parents=True)
+        (folder / "recipe.py").write_text(textwrap.dedent(src), encoding="utf-8")
+        return tmp.name
+
+    def test_a_two_level_chain_credits_the_script(self):
+        """#1352 旧树也绿，守的是不回退：直达只在第二层实现里（脚本 → browser_recommendations
+        → browser_settings 的 p.start），只扫一层就漏掉它。"""
+        d = self._one_script('''\
+            from typing import TYPE_CHECKING
+
+            if TYPE_CHECKING:
+                from recipe_lib.vivo import browser_recommendations
+
+            BROWSER_PKG = "com.example.browser"
+
+
+            def _(p, rt):
+                browser_recommendations(p, rt)
+            ''')
+        self.assertEqual(entries.used_by(d),
+                         {("direct", "com.example.browser",
+                           "com.example.browser.settings.component.BrowserPreferencesPage"): {"T1"}})
+
+    def test_an_imported_implementation_without_a_call_is_credited(self):
+        """#1352 脚本 import 了实现却没调用时，入口速查也按同一份并集口径算出这台机（今天只有词库这么做）。"""
+        d = self._one_script('''\
+            from typing import TYPE_CHECKING
+
+            if TYPE_CHECKING:
+                from recipe_lib.oppo import browser_settings_direct
+            ''')
+        used = entries.used_by(d)
+        self.assertEqual(used.get(("intent", entries.APP_SETTINGS_ACTION, "com.heytap.browser")),
+                         {"T1"})
+
+    def test_a_nested_local_helper_is_not_the_library_one(self):
+        """#1352 PKT110 在段函数里定义了嵌套同名本地函数：模块级同名定义由 defines 拦住，嵌套的
+        不会，得靠「这个调用没有归属模块」筛掉，否则库里那份会被白扫一遍。"""
+        d = self._one_script('''\
+            def step(p, rt):
+                def negative_screen(p, rt):
+                    return None
+                negative_screen(p, rt)
+            ''', brand="xiaomi")
+        self.assertEqual(entries.used_by(d), {})
+
+    def test_used_by_reads_activity_passed_as_a_keyword(self):
+        """`p.start(pkg, activity=".X")` 把页面名走关键字：只认位置实参会把这条直达漏掉。"""
+        d = self._one_script('''\
+            def _(p, rt):
+                p.start("com.example.client", activity=".ui.Main")
+            ''')
+        self.assertEqual(entries.used_by(d),
+                         {("direct", "com.example.client",
+                           "com.example.client.ui.Main"): {"T1"}})
+
+    def test_open_app_settings_reads_the_activity_argument(self):
+        """`open_app_settings(包名, 页面, …)` 的页面是第二个实参：读更靠后的实参会把这条 Intent 读丢。"""
+        d = self._one_script('''\
+            def open_app_settings(package, activity, title=""):
+                return None
+
+
+            def _(p, rt):
+                open_app_settings("com.example.store", ".ui.Settings", title=helper())
+            ''')
+        self.assertEqual(entries.used_by(d),
+                         {("intent", entries.APP_SETTINGS_ACTION, "com.example.store"): {"T1"}})
+
     def test_open_app_settings_needs_two_arguments(self):
         """只传了包名的 open_app_settings 不算出处：把包名当成页面会给这台机凭空挂一条 Intent。"""
         import tempfile
@@ -196,6 +338,21 @@ class SourceTest(unittest.TestCase):
         doc = (ROOT / "docs" / "清单" / "入口速查.md").read_text(encoding="utf-8")
         self.assertEqual(doc, entries.markdown(RECIPES),
                          "改了 tool/entries.py 或机型脚本后重新生成：python3 tool/entries.py > docs/清单/入口速查.md")
+
+
+class EntriesFamilyTests(unittest.TestCase):
+    """族自己的两条守卫（#1401）：句柄与入口表对得上，case 行是纯数据。"""
+
+    def test_snapshot_and_handles_agree(self):
+        self.assertEqual(entries_family.FAMILY.violations(), [])
+
+    def test_case_rows_are_pure_data(self):
+        self.assertEqual(family.pure_data_violations(entries_family), [])
+
+    def test_every_id_is_the_canonical_spelling(self):
+        """`id` 是手写的，重复了 `family` / `group` 两个字段：改字段不改 id 今天没有守卫。"""
+        for case in entries_family.CASES:
+            self.assertEqual(case["id"], f"{case['family']}/{case['group']}", case["id"])
 
 
 class FakeReader:
@@ -246,7 +403,7 @@ class FakeReader:
 
 def phone(reader):
     """一台带假读屏的 Phone，装配走 fixtures.phone_stub()。"""
-    return fixtures.phone_stub("test", d=reader, W=1080, H=2400)
+    return fixtures.phone_stub("test", reader=reader, W=1080, H=2400)
 
 
 class ReachTest(unittest.TestCase):
@@ -272,6 +429,13 @@ class ReachTest(unittest.TestCase):
         self.assertFalse(entries.landed(p, entries.Direct("com.a", ".One")))
         r.current = "com.a/.One"
         self.assertTrue(entries.landed(p, entries.Direct("com.a", ".One")))
+
+    def test_landing_needs_a_focus_that_has_a_page(self):
+        """前台读不到（空串 / None / 没有页面分隔符）都不算到了。"""
+        p = phone(FakeReader())
+        for focus in ("", None, "com.a.Only"):
+            p.focus = lambda focus=focus: focus
+            self.assertFalse(entries.landed(p, entries.Direct("com.a", ".One")), focus)
 
     def test_allow_search_false_never_opens_the_settings_search(self):
         """只试直达档：设置搜索会把设备交给系统设置，入口必须留在本 App 里时不能走（#912）。"""
@@ -423,6 +587,99 @@ class ReachTest(unittest.TestCase):
         r.shell = boom
         self.assertEqual(self.reach(phone(r)), "direct")
 
+    def test_a_dead_entry_does_not_stop_the_next_direct(self):
+        """一条直达打不开只换下一档：break 会连带跳过后面还能打开的直达。"""
+        r = FakeReader(lands={"com.b/com.b.P2"})
+
+        def boom_or_shell(cmd, timeout=None):
+            if ".P1" in cmd:
+                raise RuntimeError("boom")
+            return FakeReader.shell(r, cmd, timeout)
+        r.shell = boom_or_shell
+        entry = entries.Entry(menu="…", direct=(
+            entries.Direct("com.b", ".P1", keep_task=True),
+            entries.Direct("com.b", ".P2", keep_task=True)))
+        self.assertEqual(self.reach(phone(r), entry), "direct")
+
+    def test_a_dead_entry_logs_the_page_it_tried(self):
+        """打不开时日志写的是这一档的页面，不能是 None 或另一档的写法。"""
+        p = phone(FakeReader())
+        p.setting = lambda *a, **k: False
+
+        def gone(*a, **k):
+            raise RuntimeError("boom")
+        p.start = gone
+        entry = entries.Entry(menu="…", direct=(entries.Direct("com.a", ".One"),))
+        lines = []
+        self.assertIsNone(entries.reach(p, entry, log=lines.append, sleep=no_wait, settle=0))
+        self.assertTrue(any("· 直达 com.a.One 打不开" in line for line in lines), lines)
+
+    def test_a_dead_intent_entry_logs_the_launch_command(self):
+        """Intent 档打不开时日志写拉起命令（动作 + 包），不是页面名。"""
+        r = FakeReader()
+        entry = entries.Entry(menu="…", direct=(
+            entries.Direct("com.a", ".Market", action="oppo.intent.action.APP_SETTINGS"),))
+
+        def gone(cmd, timeout=None):
+            raise RuntimeError("boom")
+        r.shell = gone
+        p = phone(r)
+        p.setting = lambda *a, **k: False
+        lines = []
+        self.assertIsNone(entries.reach(p, entry, log=lines.append, sleep=no_wait, settle=0))
+        self.assertTrue(any("· 直达 am start" in line and "-a oppo.intent.action.APP_SETTINGS" in line
+                            for line in lines), lines)
+
+    def test_a_miss_is_logged_as_not_landing(self):
+        """落在别的页面要报「没落在这一页」，不能只报「打不开」或什么都不报。"""
+        p = phone(FakeReader())
+        p.setting = lambda *a, **k: False
+        entry = entries.Entry(menu="…", direct=(entries.Direct("com.a", ".One"),))
+        lines = []
+        self.assertIsNone(entries.reach(p, entry, log=lines.append, sleep=no_wait, settle=0))
+        self.assertTrue(any("没落在这一页" in line for line in lines), lines)
+
+    def test_a_landing_wait_uses_the_injected_clock_and_budget(self):
+        """在注入的钟上，未落地的直达按 timeout / poll 封顶轮询：轮数由这两项决定。"""
+        p = phone(FakeReader())
+        p.setting = lambda *a, **k: False
+        entry = entries.Entry(menu="…", direct=(entries.Direct("com.a", ".One"),))
+        samples = []
+        original = p.focus
+        p.focus = lambda: samples.append(1) or original()
+        entries.reach(p, entry, log=lambda *a: None, sleep=no_wait, settle=0, now=lambda: 0.0)
+        self.assertEqual(len(samples), 21)
+
+    def test_the_landing_wait_reads_the_clock_it_was_given(self):
+        """注入的钟一下越过 4 秒预算：一次采样都不做，不能偷偷用真实时钟。"""
+        p = phone(FakeReader())
+        p.setting = lambda *a, **k: False
+        entry = entries.Entry(menu="…", direct=(entries.Direct("com.a", ".One"),))
+        ticks = iter(range(0, 10000, 10))
+        samples = []
+        original = p.focus
+        p.focus = lambda: samples.append(1) or original()
+        entries.reach(p, entry, log=lambda *a: None, sleep=no_wait, settle=0, now=lambda: next(ticks))
+        self.assertEqual(samples, [])
+
+    def test_reach_forwards_the_settle_it_was_given(self):
+        """调用点给的 settle 要传到 Phone.start：放宽等待只该由调用点决定。"""
+        p = phone(FakeReader(lands={"com.a/com.a.One"}))
+        seen = []
+        original = p.start
+        p.start = lambda pkg, act, **kw: (seen.append(kw), original(pkg, act, **kw))[1]
+        self.assertEqual(entries.reach(p, self.ENTRY, log=lambda *a: None, sleep=no_wait, settle=0), "direct")
+        self.assertEqual(seen, [{"settle": 0}])
+
+    def test_reach_default_settle_is_the_shared_fast_path(self):
+        """不传 settle 时用 1.2：这一档与 open_direct 的默认值同源。"""
+        p = phone(FakeReader(lands={"com.a/com.a.One"}))
+        seen = []
+        original = p.start
+        p.start = lambda pkg, act, **kw: (seen.append(kw), original(pkg, act, **kw))[1]
+        self.assertEqual(entries.reach(p, self.ENTRY, log=lambda *a: None, sleep=no_wait), "direct")
+        self.assertEqual(seen, [{"settle": 1.2}])
+
 
 # ---------- 来源 tests/test_assistant_entry_901.py ----------
 #   #901：OPPO / 一加 / realme 负一屏入口的手势加固与失败现场。
@@ -479,15 +736,15 @@ def shell_recorder_901(p, swipes, before=HOME_PAGE_901, after=ICON_PAGE_901, foc
             state["front"], state["home"] = LAUNCHER_901, True
         elif cmd.startswith("input swipe"):
             swipes.append(cmd)
-        return SimpleNamespace(output="", exit_code=0)
+        return shell_result("")
 
-    p.d.shell.side_effect = shell
+    p.shell.side_effect = shell
     p.focus.side_effect = lambda: state["front"]
     p.tree.side_effect = lambda: page_901(after if swipes else after_home if state["home"] else before)
 
 
 def commands_901(p):
-    return [call.args[0] for call in p.d.shell.call_args_list]
+    return [call.args[0] for call in p.shell.call_args_list]
 
 
 def load_901(p, recipe):
@@ -605,7 +862,7 @@ class AssistantEntryTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "未停在系统桌面"):
                     load_901(p, recipe)["assistant_icon"]()
                 self.assertFalse(any("input swipe" in c.args[0]
-                                     for c in p.d.shell.call_args_list))
+                                     for c in p.shell.call_args_list))
 
     def test_missing_entry_reports_where_the_swipe_stopped(self):
         """认不到头像入口：输出带上停在哪个 Activity 与页面结构摘要，文案保持不变。"""
@@ -1085,7 +1342,7 @@ def expects_667(p):
 
 
 def shells_667(p):
-    return [c.args[0] for c in p.d.shell.call_args_list]
+    return [c.args[0] for c in p.shell.call_args_list]
 
 
 def fail_direct_667(pkg, activity=None, **kw):
@@ -1192,6 +1449,23 @@ class XiaomiTest(unittest.TestCase):
         p.off.assert_called_once()
         self.assertEqual(p.off.call_args.kwargs["page"], "com.android.calendar·用户体验计划")
 
+    def test_the_calendar_page_that_never_opens_falls_back_to_the_menu(self):
+        """23049RAD8C：日历的用户体验计划页没导出时裸拉起首页、再从齿轮进去——天气那条路照常走。
+
+        旧树也绿（老 `.py` 的 `except Exception` 也走这条回退），守的是转成数据后不回退。"""
+        p = phone_667(fail_direct_667)
+        p.find.return_value = None
+        p.tree.return_value.iter.return_value = []
+        p.entry.return_value = True
+        p.tap.return_value = True
+        scope, _ = load_recipe(p, ROOT / "recipes/xiaomi/23049RAD8C/23049RAD8C.toml", only="天气和日历")
+        self.assertEqual(started_667(p), [("com.miui.weather2",),
+                                          ("com.android.calendar", ".settings.UserExperienceActionBarActivity"),
+                                          ("com.android.calendar",)])
+        self.assertEqual([c.kwargs["page"] for c in p.off.call_args_list],
+                         ["天气·用户体验计划", "日历·用户体验计划"])
+        self.assertEqual(scope["FAILED_STEPS"], [])
+
 
 class VivoTest(unittest.TestCase):
     def run_step(self, name, p):
@@ -1289,6 +1563,64 @@ class OpenDirectTest(unittest.TestCase):
         p = fixtures.phone_mock()
         entries.open_direct(p, entries.Direct("com.android.settings", ".ad.AdServiceSettings"))
         self.assertEqual(p.start.call_args.args, ("com.android.settings", ".ad.AdServiceSettings"))
+
+    def test_settle_default_is_forwarded_to_phone_start(self):
+        """`open_direct` 自己的默认 settle 也传给 Phone.start。"""
+        r = FakeReader(lands={"com.a/com.a.One"})
+        p = phone(r)
+        seen = []
+        original = p.start
+        p.start = lambda pkg, act, **kw: (seen.append(kw), original(pkg, act, **kw))[1]
+        entries.open_direct(p, entries.Direct("com.a", ".One"))
+        self.assertEqual(seen, [{"settle": 1.2}])
+
+    def test_bare_launch_failure_names_the_page_and_keeps_the_output_tail(self):
+        """报错写清哪一页打不开、只留输出最后 200 字，长输出不把整段日志刷掉。"""
+        r = FakeReader()
+        long = "x" * 260 + "TAILMARK"
+        r.shell = lambda cmd, timeout=None: types.SimpleNamespace(output=long, exit_code=1)
+        direct = entries.Direct("com.b", ".Page", keep_task=True)
+        with self.assertRaises(RuntimeError) as caught:
+            entries.open_direct(phone(r), direct)
+        message = str(caught.exception)
+        self.assertTrue(message.startswith("无法打开 com.b.Page："), message)
+        self.assertTrue(message.endswith("TAILMARK"), message)
+        self.assertEqual(len(message.split("：", 1)[1]), 200)
+
+    def test_bare_launch_failure_with_no_output_reports_an_empty_tail(self):
+        """输出读不到时错误里不留占位串，只留页面名。"""
+        r = FakeReader()
+        r.shell = lambda cmd, timeout=None: types.SimpleNamespace(output=None, exit_code=1)
+        direct = entries.Direct("com.b", ".Page", keep_task=True)
+        with self.assertRaises(RuntimeError) as caught:
+            entries.open_direct(phone(r), direct)
+        self.assertEqual(str(caught.exception), "无法打开 com.b.Page：")
+
+    def test_error_text_in_a_successful_exit_still_fails(self):
+        """退出码为 0 但输出里有 Error：拉不起来仍是失败（`or` 不能写成 `and`）。"""
+        r = FakeReader()
+        r.shell = lambda cmd, timeout=None: types.SimpleNamespace(
+            output="Error: Activity not started", exit_code=0)
+        direct = entries.Direct("com.b", ".Page", keep_task=True)
+        with self.assertRaises(RuntimeError):
+            entries.open_direct(phone(r), direct)
+
+    def test_nonzero_exit_with_clean_output_fails(self):
+        """退出码非 0 就算输出干净也算失败。"""
+        r = FakeReader()
+        r.shell = lambda cmd, timeout=None: types.SimpleNamespace(
+            output="Starting: Intent { }", exit_code=1)
+        direct = entries.Direct("com.b", ".Page", keep_task=True)
+        with self.assertRaises(RuntimeError):
+            entries.open_direct(phone(r), direct)
+
+    def test_clean_output_with_zero_exit_passes(self):
+        """输出干净、退出码 0 的裸启动不抛：正常成功的这一档不能被当成失败。"""
+        r = FakeReader()
+        r.shell = lambda cmd, timeout=None: types.SimpleNamespace(
+            output="Starting: Intent { }", exit_code=0)
+        direct = entries.Direct("com.b", ".Page", keep_task=True)
+        entries.open_direct(phone(r), direct)   # 不抛就是通过
 
 
 # ---------- 来源 tests/test_entry_hops_286.py ----------
@@ -1492,7 +1824,7 @@ GEAR_CENTER_305 = (995, 165)
 
 
 def surface_sources():
-    """三个库的公开实现：{名字: 源码}（`__all__` 全局唯一，按名字查即可）。"""
+    """数据可点名的库实现：{名字: 源码}（名字全局唯一，按名字查即可）。"""
     return {name: source for name, (_module, source) in recipe_source.library_sources().items()}
 
 
@@ -1704,6 +2036,15 @@ def calls_on_p_530(tree, method):
             and n.func.value.id == "p"]
 
 
+def _nested_ops(ops):
+    """按书写顺序摊平 `ops` / `else_ops`：条件分支里的入口也算这一段用到的入口。"""
+    for op in ops:
+        yield op
+        for key in ("ops", "else_ops"):
+            if key in op:
+                yield from _nested_ops(op[key])
+
+
 class VivoStoreEntryTests(unittest.TestCase):
     """vivo 参考脚本的商店段改用引擎入口，不再按精确文字点底栏（#530）。"""
 
@@ -1719,8 +2060,10 @@ class VivoStoreEntryTests(unittest.TestCase):
                     names = [a.value for call in calls_on_p_530(tree, "tab")
                              for a in call.args if isinstance(a, ast.Constant)]
                 else:
-                    # 数据段：require_tab 就是引擎的底带 p.tab()（ADR-0012）
-                    names = [op.get("name") for op in store["ops"] if op.get("kind") == "require_tab"]
+                    # 数据段：require_tab 就是引擎的底带 p.tab()（ADR-0012）。直达不通后的
+                    # 「我的 → 设置」回退写在 else_ops 里，所以要连嵌套子 op 一起看。
+                    names = [op.get("name") for op in _nested_ops(store["ops"])
+                             if op.get("kind") == "require_tab"]
                 self.assertIn("我的", names, "商店段没改用 p.tab(\"我的\")")
 
 
@@ -1830,9 +2173,9 @@ def page_texts_796(*labels, top=100):
 
 
 def home_presses_796(p):
-    """按 HOME 的次数：shell 与 `d.press` 两条路都算。"""
-    return ([c.args[0] for c in p.d.shell.call_args_list if "keyevent HOME" in c.args[0]]
-            + [c.args[0] for c in p.d.press.call_args_list if c.args[0] == "home"])
+    """按 HOME 的次数：shell 与门面 `press` 两条路都算。"""
+    return ([c.args[0] for c in p.shell.call_args_list if "keyevent HOME" in c.args[0]]
+            + [c.args[0] for c in p.press.call_args_list if c.args[0] == "home"])
 
 
 def landing_failed_796(pkg, activity=None, **kw):
@@ -1866,9 +2209,9 @@ class PnmNegativeScreenEntryTests(unittest.TestCase):
         p = phone_796(find=lambda text, **kw: object() if text == "头像" else None)
         scope, _ = load_796(p, PNM_796, "负一屏")
         self.assertEqual(scope["FAILED_STEPS"], [])
-        self.assertEqual(p.d.shell.call_args_list[0].args[0], HIBOARD_START_796)
+        self.assertEqual(p.shell.call_args_list[0].args[0], HIBOARD_START_796)
         self.assertEqual(home_presses_796(p), [])
-        self.assertEqual(len(p.d.shell.call_args_list), 1)
+        self.assertEqual(len(p.shell.call_args_list), 1)
         p.tap.assert_any_call("头像", exact=True, scrolls=0)
 
     def test_negative_screen_falls_back_to_the_swipe_when_the_activity_does_not_land(self):
@@ -1877,9 +2220,9 @@ class PnmNegativeScreenEntryTests(unittest.TestCase):
         scope, out = load_796(p, PNM_796, "负一屏")
         self.assertEqual(scope["FAILED_STEPS"], ["负一屏"])
         self.assertIn("负一屏没打开", out)
-        self.assertEqual(p.d.shell.call_args_list[0].args[0], HIBOARD_START_796)
+        self.assertEqual(p.shell.call_args_list[0].args[0], HIBOARD_START_796)
         self.assertEqual(len(home_presses_796(p)), 1)
-        self.assertTrue(any("input swipe" in c.args[0] for c in p.d.shell.call_args_list))
+        self.assertTrue(any("input swipe" in c.args[0] for c in p.shell.call_args_list))
 
 
 class PnmAdTrackingEntryTests(unittest.TestCase):
@@ -1913,7 +2256,11 @@ class PnmAdTrackingEntryTests(unittest.TestCase):
         p.setting.assert_not_called()
 
     def test_ad_tracking_does_not_swallow_a_locked_screen(self):
-        """锁屏同理：上抛给上层停段，不静默换入口。"""
+        """锁屏同理：上抛给上层停段，不静默换入口。
+
+        这条是人为让 `p.start` 抛 `ScreenLocked` 的守卫，不是生产路径：当前 `p.start` 落点不对时抛的
+        是普通 `RuntimeError`，锁屏只在 `rt.page` 与段前检查里抛，`opened()` 的 `ScreenLocked` 分支是
+        给将来会抛它的调用方留的。"""
         p = phone_796()
         p.start.side_effect = ScreenLocked("手机锁屏")
         scope, _ = load_796(p, PNM_796, "广告跟踪")
@@ -1928,9 +2275,9 @@ class PlrSearchEntryTests(unittest.TestCase):
                   texts=lambda: page_texts_796("搜索范围"))
         scope, _ = load_796(p, PLR_796, "下拉搜索")
         self.assertEqual(scope["FAILED_STEPS"], [])
-        self.assertEqual(p.d.shell.call_args_list[0].args[0], SEARCH_SETTING_796)
+        self.assertEqual(p.shell.call_args_list[0].args[0], SEARCH_SETTING_796)
         self.assertEqual(home_presses_796(p), [])
-        self.assertFalse(any("input swipe" in c.args[0] for c in p.d.shell.call_args_list))
+        self.assertFalse(any("input swipe" in c.args[0] for c in p.shell.call_args_list))
         p.tap.assert_any_call("搜索范围", exact=True)
 
     def test_pull_down_search_falls_back_to_the_desktop_gesture(self):
@@ -1940,9 +2287,9 @@ class PlrSearchEntryTests(unittest.TestCase):
         self.assertEqual(scope["FAILED_STEPS"], ["下拉搜索"])
         self.assertIn("下拉没进全局搜索", out)
         self.assertIn("没进全局搜索设置页", out)
-        self.assertEqual(p.d.shell.call_args_list[0].args[0], SEARCH_SETTING_796)
+        self.assertEqual(p.shell.call_args_list[0].args[0], SEARCH_SETTING_796)
         self.assertEqual(len(home_presses_796(p)), 1)
-        self.assertTrue(any("input swipe" in c.args[0] for c in p.d.shell.call_args_list))
+        self.assertTrue(any("input swipe" in c.args[0] for c in p.shell.call_args_list))
 
 
 # ---------- 来源 tests/test_store_privacy_933.py ----------
@@ -2228,7 +2575,9 @@ class StoreSegmentTests(unittest.TestCase):
 
     def test_rmx3700_passes_both_wording(self):
         scope = self.segment("RMX3700", "软件商店", tap_by_scroll=True, wait_page=True)
-        self.assertIn(PRIVACY_933, [c.args[0] for c in scope["tap_by_scroll"].call_args_list])
+        passed = [c.args[0] for c in scope["tap_by_scroll"].call_args_list]
+        # 页面树里写的是 TOML 数组（list），与别处那条一样按内容比。
+        self.assertIn(list(PRIVACY_933), passed)
 
     def test_phk110_passes_both_wording(self):
         scope = self.segment("PHK110", "软件商店个性化",
@@ -2506,7 +2855,7 @@ def literal_730(node):
 
 
 def monkey_shells_730(tree):
-    """`p.d.shell("… monkey … com.android.thememanager …")`：注定 abort 的那条命令。"""
+    """`p.shell("… monkey … com.android.thememanager …")`：注定 abort 的那条命令。"""
     hits = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not node.args:
@@ -2568,9 +2917,9 @@ class ThemeFallbackBehaviourTests(unittest.TestCase):
         def shell(command, timeout=None):
             for package, output in paths.items():
                 if command == f"pm path {package}":
-                    return SimpleNamespace(output=output, exit_code=0)
-            return SimpleNamespace(output="", exit_code=0)
-        p.d.shell.side_effect = shell
+                    return shell_result(output)
+            return shell_result("")
+        p.shell.side_effect = shell
         out = io.StringIO()
         scope, _ = load_recipe(p, path, only="主题", out=out)
         return p, out.getvalue(), scope
@@ -2581,7 +2930,7 @@ class ThemeFallbackBehaviourTests(unittest.TestCase):
             with self.subTest(recipe=path.parent.name):
                 p, _, _ = self.load(path, "", "package:/system/app/ThemeManager/ThemeManager.apk")
                 # 只比对拉起那一步：往后的「我的 → 齿轮」与开关校验由 #906 的用例守
-                p.d.shell.assert_any_call(f"pm path {THEME}")
+                p.shell.assert_any_call(f"pm path {THEME}")
                 p.start.assert_called_once_with(THEME, DIRECT)
 
     # 缺失主题管理包时按跳过收尾的那条判据由 #906 / #902 一起守（覆盖全部脚本），这里不再重复。
@@ -2787,6 +3136,37 @@ def verifies_switches_906(ops):
     return False
 
 
+def _walk_toml_ops(value):
+    """一份 catalog 数据里所有 op 表（含 `ops` / `else_ops` 与实参回调块）。"""
+    if isinstance(value, dict):
+        if "kind" in value:
+            yield value
+        for inner in value.values():
+            yield from _walk_toml_ops(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from _walk_toml_ops(inner)
+
+
+class ThemeDeadEndsSingleSourceTests(unittest.TestCase):
+    """`THEME_DEAD_ENDS` 的唯一 owner 是 `tool/entries.py`，十份小米数据里抄的是同一份值。
+
+    旧树也绿，守的是单一来源不漂移：改了库常量而数据没跟着改（或反过来），这里报红。"""
+
+    def test_xiaomi_start_or_skip_dead_ends_match_the_library_constant(self):
+        found = []
+        for path in sorted(Path(RECIPES).glob("xiaomi/**/*.toml")):
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+            for op in _walk_toml_ops(data):
+                if op.get("kind") == "start_or_skip" and "dead_ends" in op:
+                    found.append((path, frozenset(op["dead_ends"])))
+        self.assertTrue(found, "一份小米 start_or_skip 的 dead_ends 都没扫到：发现口径坏了")
+        for path, dead_ends in found:
+            with self.subTest(recipe=str(path.relative_to(ROOT))):
+                self.assertEqual(dead_ends, entries.THEME_DEAD_ENDS,
+                                 "数据里的 dead_ends 与 entries.THEME_DEAD_ENDS 不一致")
+
+
 class ThemeLandingGuardTests(unittest.TestCase):
     def test_every_theme_recipe_is_discovered(self):
         """发现口径：`.toml` 与 `.py` 两条路对「哪份脚本有主题段」要给同一个答案（#1266）。"""
@@ -2842,7 +3222,7 @@ class ThemeSettingsLandingTests(unittest.TestCase):
 
         def shell(command, timeout=None):
             return SimpleShell(INSTALLED_906 if command == f"pm path {THEME_906}" else "")
-        p.d.shell.side_effect = shell
+        p.shell.side_effect = shell
         p.switches.side_effect = lambda *a, **k: [(name, on, (900, 500)) for name, on in rows.items()]
 
         def fake_off(*a, only=None, **k):
@@ -2910,21 +3290,19 @@ class ThemeUnreachableStillSkippedTests(unittest.TestCase):
             with self.subTest(recipe=str(path.relative_to(ROOT))):
                 p = phone_mock()
                 p.locked = lambda: False
-                p.d.shell = Mock(return_value=SimpleShell(""))
+                p.shell.return_value = shell_result("")
                 out = io.StringIO()
                 scope, _ = load_recipe(p, path, only="主题", out=out)
                 self.assertEqual(scope["SKIPPED_STEPS"], [])
                 self.assertEqual(scope["FAILED_STEPS"], [])
                 self.assertIn("本机没有主题管理包，跳过", out.getvalue())
-                p.d.shell.assert_any_call(f"pm path {THEME_906}")
+                p.shell.assert_any_call(f"pm path {THEME_906}")
                 p.start.assert_not_called()
 
 
-class SimpleShell:
-    """`p.d.shell` 的返回形状：只要 output / exit_code。"""
-
-    def __init__(self, output=""):
-        self.output, self.exit_code = output, 0
+def SimpleShell(output=""):     # noqa: N802 - 旧名字，调用点很多，保留
+    """`p.shell` 的返回形状：是字符串，另带 `exit_code`（#1474 起与门面返回同一个类型）。"""
+    return shell_result(output)
 
 
 # ---------- 来源 tests/test_theme_unreachable_902.py ----------
@@ -2956,10 +3334,10 @@ class ThemeUnreachableTests(unittest.TestCase):
         def shell(command, timeout=None):
             for package, output in installed.items():
                 if command == "pm path " + package:
-                    return SimpleNamespace(output=output, exit_code=0)
-            return SimpleNamespace(output="", exit_code=0)
+                    return shell_result(output)
+            return shell_result("")
 
-        p.d.shell.side_effect = shell
+        p.shell.side_effect = shell
         # 落点只认 `Phone.start` 报错里带着的那份；抛错之后再读前台有窗口期，故意让它读成别的。
         p.screen.focus = lambda: "com.example.stale/.Main"
         p.start.side_effect = RuntimeError(
@@ -2973,7 +3351,7 @@ class ThemeUnreachableTests(unittest.TestCase):
         """只装了主题管理包、没有主题商店：脚本会走代理页兜底。"""
         def shell(command, timeout=None):
             installed = command == "pm path " + THEME_902
-            return SimpleNamespace(output="package:/system/app/ThemeManager/ThemeManager.apk"
+            return shell_result("package:/system/app/ThemeManager/ThemeManager.apk"
                                    if installed else "", exit_code=0)
         return shell
 
@@ -3019,7 +3397,7 @@ class ThemeUnreachableTests(unittest.TestCase):
         p = phone_mock()
         p.locked = lambda: False
         p.screen.focus = lambda: LAUNCHER_902
-        p.d.shell.side_effect = self.manager_only()
+        p.shell.side_effect = self.manager_only()
         p.start.side_effect = RuntimeError(f"无法打开 {THEME_902}：** No activities found to run")
         out = io.StringIO()
         scope, _ = load_recipe(p, ROOT / "recipes/xiaomi/24129PN74C/24129PN74C.toml", only="主题", out=out)
@@ -3032,7 +3410,7 @@ class ThemeUnreachableTests(unittest.TestCase):
         p = phone_mock()
         p.locked = lambda: False
         p.screen.focus = lambda: LAUNCHER_902
-        p.d.shell.side_effect = self.manager_only()
+        p.shell.side_effect = self.manager_only()
         p.start.side_effect = adb_link.DeviceLost("device offline")
         with self.assertRaises(adb_link.DeviceLost):
             load_recipe(p, ROOT / "recipes/xiaomi/24129PN74C/24129PN74C.toml", only="主题", out=io.StringIO())

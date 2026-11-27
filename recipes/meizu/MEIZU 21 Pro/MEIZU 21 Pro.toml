@@ -2,7 +2,7 @@
 # 2026-10-30 真机分段验证：除浏览器、应用商店两段外其余目标已读到关闭；两段的启动落点与中间跳转在
 # #523 改过，尚未真机复测。不处理通知渠道、快应用或广告包；不改服务类通知与负一屏卡片。
 #
-# 家族库按这些常量选走法（#1246），缺省档与实现见 recipe_nav / recipe_strategies。
+# 家族库按这些常量选走法（沿用 #1246），缺省档与实现见 recipe_lib/。
 model = "MEIZU 21 Pro"
 models = ["MEIZU 21 Pro"]
 build = "Flyme 12.6.0.0A"
@@ -19,7 +19,7 @@ CLOSE_NAMED_STYLE = "meizu"
 [[segment]]
 name = "系统跟踪"
 ops = [
-  {kind = "shell", command = "am start --windowingMode 1 -f 0x10008000 -a android.settings.SETTINGS"},
+  {kind = "start", flags = "--windowingMode 1", action = "android.settings.SETTINGS"},
   {kind = "lib", name = "wait_page", args = ["com.android.settings/com.android.settings.homepage.SettingsHomepageActivity", "我的手机"]},
   {kind = "lib", name = "goto", args = ["权限和隐私", "com.meizu.safe/com.meizu.safe.ui.permission.PermissionMainActivity", "权限和隐私", 8]},
   {kind = "lib", name = "goto", args = ["应用跟踪控制", "com.flyme.secureservice/com.flyme.secureservice.openid.ui.OAIDSettingsActivity", "应用跟踪控制", 6]},
@@ -42,6 +42,7 @@ ops = [
 
 [[segment]]
 name = "浏览器"
+# 裁决：「按读到的状态收窄」。读回文字判断主页是标准版还是极简版，切换后再回读
 code = "step_browser"
 
 [[segment]]
@@ -89,7 +90,7 @@ ops = [
 [[segment]]
 name = "手机管家"
 ops = [
-  {kind = "shell", command = "am start --windowingMode 1 -f 0x10008000 -a android.settings.SETTINGS"},
+  {kind = "start", flags = "--windowingMode 1", action = "android.settings.SETTINGS"},
   {kind = "lib", name = "wait_page", args = ["com.android.settings/com.android.settings.homepage.SettingsHomepageActivity", "我的手机"]},
   {kind = "lib", name = "goto", args = ["手机管家", "com.meizu.safe/com.meizu.safe.SecurityMainActivity", "设置", 8]},
   {kind = "lib", name = "goto", args = ["设置", "com.meizu.safe/com.meizu.safe.MainSettingsActivity", "应用下载推荐"]},

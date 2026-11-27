@@ -4,7 +4,170 @@
 
 ## 未发布
 
+### 修复
+
+- appops 解析认「Uid mode:」前缀，ColorOS 等机型的通知写回与载荷行不再被跳过（#1466）
+- 同族参考脚本按版本分量对齐：设备只报到 11.0.0 时也能选上录在 11.0.0.111 的一份（#1428）
+- 25060RK16C 在 HyperOS 4 上浏览器设置入口改走「菜单 → 设置」，HyperOS 2 路径保持不变（#1527）
+
 ### 内部
+
+- gui 侧纳入变异判据：`tasks` / `adb` 存活清零并进映射表，副本的 `src` 改成两包镜像（#1429，ADR-0043）
+- `gui/dispatcher.py` 的存活清零并进映射表（#1429，ADR-0043）
+- gui 的 `reporter` / `updates` / `update_install` 存活清零并进变异映射表（#1429，ADR-0043）
+- 手机版替换层纳入变异判据：管道打通、`view` 存活清零并进映射表（#1507，ADR-0043）
+- 手机版替换层的 `adb` 存活清零并进变异映射表（#1508，ADR-0043）
+- 手机版替换层的 `screen` 存活清零并进变异映射表（#1509，ADR-0043）
+- 手机版替换层的 `inproc` 存活清零并进变异映射表（#1510，ADR-0043）
+- 手机版替换层的 `u2` 存活清零并进变异映射表（#1511，ADR-0043）
+- 手机版替换层第一段落定，第二段 `main`/`bridge` 记表外缺口、`updates` 过判据（#1512，ADR-0043）
+- devtools 进变异镜像、摘掉未变异真副本，`check_ticket_ref` 存活清零并进映射表（#1515，ADR-0043）
+- 导入 devtools 的测试按用例回填 sys.path / sys.modules / 标准流，防改写漏进变异子进程（#1516，ADR-0043）
+- devtools 的 `commits` 与三份 `check_*` 存活清零并进变异映射表（#1517，ADR-0043）
+- `glob_scan` / `script_surface` 存活清零并进变异映射表（#1518，ADR-0043）
+- `test_anchors` / `unittest_summary` 存活清零并进变异映射表（#1519，ADR-0043）
+- devtools 的 `gh` / `claim` / `stale` 存活清零并进变异映射表（#1520，ADR-0043）
+- `typecheck_recipes` 实测不达变异判据，登记为 devtools 表外缺口（#1521，ADR-0043）
+- devtools 的 followup / triage_audit / release_* 存活清零并进映射表（#1522，ADR-0043）
+- ADR-0043 增 devtools 一节：范围三档、各模块结论与表外缺口（#1523，ADR-0043）
+- 只改测试的 PR 按映射表反查拉起受影响模块并跑变异（#1531，ADR-0043）
+- 渠道判定族：`channel_decide` / `channel_arrive` 进表，`chan_fast` 记表外缺口（#1533，ADR-0043）
+- `phone/session` 存活清零进映射表，`phone/toggler` 记表外缺口（#1534，ADR-0043）
+- `adb_link` / `huawei_channels` 存活清零并进变异映射表（#1535，ADR-0043）
+- 读屏基础族：`fast` / `wait` / `captures` 存活清零并进映射表，`row` 记表外缺口（#1536，ADR-0043）
+- 渠道判定族二：批处理 / 拨动 / 隐藏名单 / 屏幕快照四份存活清零并进映射表（#1537，ADR-0043）
+- 数据与词表：`entries` / `vocab` 存活清零并进映射表（#1544，ADR-0043）
+- 观测基座 `phone/screen` 存活清零并进映射表（#1538，ADR-0043）
+- 手机导航、弹窗与启动落点三份模块存活清零并进变异映射表（#1539，ADR-0043）
+- 脚本工具面四份 `adapt`/`explore`/`recipe_audit`/`verify_ledger` 清零进表（#1545，ADR-0043）
+- `phone/connection` / `settings_search` / `ui_session` 存活清零进表（#1540，ADR-0043）
+- catalog 装载内核 `loader` 存活清零并进变异映射表（#1541，ADR-0043）
+- 杂项：`stdio`/`troubleshooting`/`backups` 清零进表，`run` 记表外缺口（#1546，ADR-0043）
+- 零变异节点 9 份（geometry / phone 壳 / recipe 转发壳）实测无可变异，不入映射表（#1547，ADR-0043）
+- 脚本运行时与唯一装载入口存活清零并进变异映射表（#1543，ADR-0043）
+- catalog 解释器与启动命令存活清零并进变异映射表（#1542，ADR-0043）
+- 变异工作目录名超长时改用摘要，一次判几十个模块不再撞文件名上限（#1445）
+
+## 0.4.5 · 2026-11-18
+
+3755 项设备无关回归通过，ruff、mypy 与机型脚本类型检查通过；Mac 两包签名、公证并在本机启动，Windows 两包 CI 打包与冒烟通过；手机版 APK 在真机（Find X10 Pro Max / PMX110）上从 0.4.3 覆盖安装、启动并走完检测与扫描；机型脚本没有真机复测。
+
+### 新增
+
+- 收卓易 FreemeOS 家族：品牌映射、入口速查一条直达、清单文档与探路挑包前缀（#1293）
+- 华为 ALN-AL00 渠道清单工具的版本门禁加认 `C00E215R4P16`，证据是报告者用临时实现跑出的清单（#1449）
+- 手机版认出 Sui（Zygisk）提供的 Shizuku 接口，装了 Sui 不用再配对无线调试（#1451）
+
+### 修复
+
+- 华为应用通知页总开关那一行没有文字时不再借第一个渠道名，`only` 不会点中总开关（#1448）
+- catalog 装载校验补全 print 必填键 text，防无守卫执行 KeyError（#1359）
+- vivo V2303A 商店段掉线不再被宽泛 except 当成页面打不开、误走回退（#1365）
+- 连接页两处折叠面板不再被两秒一次的刷新收回或弹开（#1292）
+- 游戏中心段（PLR110 / PYB110）进「我的」与设置页都做落点校验，没落到就留现场（#1235）
+- 一加 16 视频段入口改名「个性化管理」，开关拆成广告与内容两项（#1281）
+- 一加 16 商店段的「消息管理」探测只翻前两屏，常态下省约 40 秒（#1281）
+
+### 内部
+- 设备词汇与脚本面边界写成 ADR-0045，取代 ADR-0033 的「公开面冻结」条款（#1480）
+- 门面只剩 8 个设备概念属性：12 组内部状态改读 `p.conn` / `p.screen` / 会话对象（#1479）
+- 脚本面收成一份声明：脚本与家族库只许碰 `SCRIPT_SURFACE` 里的名字，越界由 AST 守卫报红（#1477）
+- catalog 里 29 条 `am start`、monkey 与强停迁进结构化 op，入口速查不再回读生成的源码（#1478）
+- 脚本里绕过门面的点击、滑动、按键与选择器直点改走具名动词，下发路径不变（#1475）
+- 门面补 `Phone.shell` / `Phone.tap_id` 等十一个设备动词，现有调用点一行未改（#1472）
+- catalog 的 start op 能表达公开 Intent、URI、窗口模式、裸启动与 monkey 拉起（#1473）
+- 机型脚本与家族库的 82 处裸 shell 改走 `Phone.shell`，下发命令一条未变（#1474）
+- 引擎与 catalog 解释器改走门面动词，`p.d` 归零（#1476）
+- 机型测试的共享助手与安全用例收进 `tests/recipe_case.py`，复制与重写用例各加守卫（#1406）
+- 渠道引擎的分层决定写成新 ADR：快照、意图与唯一执行点的边界（#1438，ADR-0044）
+- 渠道批处理的队列、两趟重试与收尾复查搬进 `channel_batch`，行为不变（#1437）
+- 渠道拨动的判断搬成屏幕快照上的纯函数，`channel_toggle`（#1436）
+- 渠道页的到达路线与翻页下一步搬成纯函数，`channel_arrive`（#1435）
+- 渠道页的认页、页眉、组底、屏外名与可拨名单搬成屏幕快照上的纯函数，`channel_decide`（#1434）
+- 基座交出屏幕快照、通知清单、意图与进度四个值类型，动作经 `Screen.apply()` 唯一执行点落地（#1432）
+- 渠道引擎的 15 个结局收成封闭枚举，`RULES` 仍是唯一记账表（#1433）
+- 屏幕阈值收进 `tool/geometry.py` 唯一 owner，对拍驱动可钉基线提交（#1431）
+- test_recipe_strategies 的模块 docstring 与锚点描述按家族库常量分派的现状重写（#1351）
+- mutation job 加 `.mutmut` 判定缓存，非 `.py` 数据一改就整轮重跑（#1453）
+- mutation 的测试会话开头清掉 `tool/` 的进程级缓存，同类假存活加守卫（#1454）
+- 充分性判据拆成代码与数据两条：代码侧由变异测试判定，ADR-0043 记下取舍（#1415）
+- recipe_source 清到 mutation 存活 0：补页面标签、导入面与库下扫用例，降级输出逐行断言（#1421）
+- diagnostics 清到 mutation 存活 0：USB 解析补字段与大小写用例，花括号集合标等价 pragma（#1427）
+- catalog/schema 清到 mutation 存活 0，报错原文与边界值补用例（#1414）
+- recipe_meta 清到 mutation 存活 0：补段名缺省与散落文件两条用例（#1420）
+- channel_policy 清到 mutation 存活 0：补渠道 ID 受保护用例，默认值标等价变异体（#1417）
+- recipe_pick 清到 mutation 存活 0：补主脚本与变体池用例，参考脚本段去掉不可达回退，两处占位默认值标等价 pragma（#1422）
+- events 清到 mutation 存活 0：中文逐字、逐行 flush 与载荷行原样返回补用例，编码行标等价 pragma（#1419）
+- mutation 的模块 → 测试映射按覆盖矩阵补到「无测试 = 0」（#1452）
+- plan 清到 mutation 存活 0：补 str 字段收拢与下标读法两条用例（#1424）
+- summary 的插电常亮与「等」后缀补真行为用例，mutation 存活清零（#1425）
+- host 的按宿主措辞加逐字断言，mutation 存活清零（#1418）
+- mutation 驱动的失败路径、summary 措辞与文档计数按审查结果修正（#1407）
+- 按审查修正 mutation 文档口径，conftest 的缓存清理不再提前返回（#1407）
+- mutation 驱动按模块分工作目录，并补 `gui` / `aac_android` 依赖（#1414）
+- coverage_note 清到 mutation 存活 0，缺档判断拆成一行、pragma 只覆盖那一行（#1426）
+- polarity 清到 mutation 存活 0：`want_state()` 对 None 早返回，不再需要 pragma（#1416）
+- CI 加 mutation job：PR 上只跑改动模块的 mutant，summary 带 pragma 计数（#1413）
+- mutation 驱动加 `--since`，按改动面挑模块跑（#1412）
+- mutmut 接入：模块 → 测试映射与 `devtools/mutation.py` 单模块驱动（#1411）
+- OPS 加守卫：必填键必须落在该 op 的允许键里（#1360）
+- 锚点登记加断言数上限，超限只在 CI summary 里可见、不阻断合并（#1397）
+- 按批次组织的回归用例改按行为域归属，十个域的 owner 由类上 `DOMAIN` 声明（#1404）
+- 族容器补齐守卫：族注册表发现式校验、纯数据检查堵漏（#1393）
+- 测试用例的族承载形态固化为规则与 ADR-0042（#1403）
+- channel_policy 规则词元收进 `tests/channel_policy_family.py` 的族数据（#1402）
+- vocab 的按脚本冻结词条表收进 `tests/vocab_family.py` 的族数据（#1400）
+- 入口表的逐行出处用例收进 `tests/entries_family.py` 的族数据（#1401）
+- catalog 族加结构反推守卫，每个必填键都要求一条缺键 case（#1399）
+- catalog 的装载期拒绝用例收进 `tests/catalog_family.py` 的族数据（#1398）
+- 族容器 tests/family.py 落成，快照更新必须附理由（#1395）
+- CI summary 追加「测试规模」：用例数、文件数、行数由 AST 现算（#1394）
+- 19 个仓库工具链模块从 `tool/` 搬进 `devtools/`，`tool/` 只剩出厂引擎（#1391，ADR-0041）
+- 冻结 `tool/` 的出厂引擎与仓库工具链边界，新增守卫用例（#1390，ADR-0041）
+- 执行编排搬进 `gui/dispatcher.py`，铃声、断线措辞与 adb 存活探测由 `Api` 按调用时注入（#1383，ADR-0011）
+- 计划侧九个符号搬进 `gui/tasks.py`，步骤身份收成 `tool/plan.py` 的 `StepKind` 词表（#1386，ADR-0011）
+- 启动建议、两条复制提示与写剪贴板搬进 `gui/startup.py`，弹窗标题仍取 `APP_NAME`（#1382，ADR-0011）
+- 错误上报搬进 `gui/reporter.py`，版本号与地址等常量由 `Api` 注入（#1384，ADR-0011）
+- adb 发现与下载搬进 `gui/adb.py`，版本与源表仍留在 `gui/app.py` 注入（#1385，ADR-0011）
+- `gui/toolpath.py` 收下惰性加载 tool/，`_tool()` 与 BASE / TOOL 归它（#1381，ADR-0011）
+- 剩余 34 段 `code=` 每段上方补一行「裁决：」，写明归哪一类真例外或缺哪种能力（#1374）
+- PNM-AN10 广告跟踪与 RMX3888 主题转数据，直达不通的判据收进 `dead_ends`（#1372）
+- 小米系统广告五段与主题两段转页面树，`system_ads_menu` 与「我的」低入口进家族库（#1367）
+- `lib` 实参支持 `{ops = [...]}` 回调块，`settle_page` 进数据词汇，四段转数据（#1371）
+- OPPO 负一屏右滑入口收成家族库 `assistant_swipe_in`，PYB110 / PLP120 四段转页面树（#1369）
+- vivo X300 Ultra 六段与 V2547DA 阅图锁屏转页面树，`code=` 只剩 i管家（#1366）
+- 荣耀 CLE-AN00 五段与 PNM-AN10 主题转数据，三个浏览器助手升格家族库（#1370）
+- vivo 商店 / 系统广告 / 全局搜索六段转页面树，`print` 加 `focus` 键（#1365）
+- OPPO 四台十一段（浏览器 / 主题 / 搜索 / 商店 / 游戏中心）转页面树，`keep` 名单落进数据（#1368）
+- 荣耀与 OPPO 各一个助手升格家族库，五段转数据（#1363）
+- 小米十一段「应用商店」转页面树，`require_tab` 加可选键 `settle`（#1364）
+- catalog 新增 `let` 等三条变量与开关校验 op，三段转数据（#1373）
+- catalog 新增 `tap_id` 等两条 op，PNM-AN10 音乐与 PJA110 下拉搜索转数据（#1362）
+- 设备诊断文本搬进 `tool/diagnostics.py`，状态与两个本机查询由 `Api` 注入（#1376）
+- 选脚本搬出 `run.py` 成 `recipe_pick.recipe_for`，`root=` 显式注入（#1361）
+- catalog 各 op 的允许键、必填键、子 ops 与词条来源收成 `OPS` 里的一条记录（#1357）
+- catalog 不产出事实的 op 种类收成 `NO_FACT_KINDS` 声明，投影函数遇未登记 kind 直接报错（#1354）
+- 词库与入口速查的两份库实现下扫合并成事实层的 `library_hits()`，生成物逐字不变（#1352）
+- `recipe_lib/__init__.py` 成为 140 个库实现名字的唯一 owner，三个 import 面退成兼容壳（#1344、ADR-0040）
+- `docs/09` 与 `verified.toml` 里的 V2547DA 旧脚本名、M154FF README 死链改到现行文件（#1339）
+- `ScreenLocked` 定义搬进 `phone/errors.py`，库层与运行时不再经 `fast` 取名字（#1335）
+- vivo V2547DA 适配说明改按主本 / 变体叙述，旧 `.py` 文件名与死链改到现行文件（#1336）
+- 清单页五处指向已改名脚本的死链与词库出处文案改到现行脚本形态（#1329）
+- 四条规则注册项补上能返红的守卫，`check` 不再只指向 CI job（#1300）
+- 冻结 `PROSE_ONLY_BOUND`：没有守卫的规则（manual / advisory / dead）71 条只许降（#1303）
+- `docs/adr/` 四份 ADR 删掉与交付事实漂移的「状态」行（#1325）
+- `code:` 规则点名的符号新增唯一性守卫，同名不同义进显式豁免表（#1302）
+- `CLAUDE.md` 的 ADR 编号枚举与 Triage 标签段移出启动路径，索引改由 `docs/adr/README.md` 承载（#1299）
+- `CLAUDE.md` 折叠 29 处同文本链接，`recipe_lib/` 两条导航行并作一条（#1327）
+- 事实层 `scan_source()` 按入参记忆化，同一份源码只解析一次，全量回归耗时回落（#1321）
+- `CLAUDE.md` 的 27 条函数级导航行搬进 ARCHITECTURE 的「函数级细节」，留一行指针（#1320、ADR-0039）
+- 清掉工具里 `.py` 机型脚本与 `@step` 的遗留分支，其余同类注释按现状改写（#1304）
+- 魅族机型测试里三条型号选择协议收成一张表，`subTest` 标出型号与家族（#1308）
+- `CLAUDE.md` 的回归规则补一句：新 worktree 跑之前先 `npm ci`（#1311）
+- 库实现表 `library_sources()` 加进程内缓存，全量回归耗时回落（#1307）
+- `catalog.load()` 在装载期核对 op 点名的库名与本机函数名，写错当场报错并给出相近候选（#1289）
+- 后台屏不另起桌面：试过后 ColorOS 会把主屏负一屏与点按一起带坏，记为已知缺口（#1283）
+- 测试里的发现式 glob 匹配 0 份不再静默通过，新增全仓反空转守卫 `tool/glob_scan.py`（#1280）
 - 机型库按家族拆进 `recipe_lib/`，加升格与共享归属守卫（#1269、ADR-0038）
 - 台账段体哈希对页面树数据一并覆盖同名例外 `.py`，改本机策略会翻成待复核（#1276）
 - 小米乙批次 8 份脚本转页面树，新增 if_setting 等三条有界 op，零差异（#1267）

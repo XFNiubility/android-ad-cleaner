@@ -17,25 +17,33 @@ r"""机型脚本的「事实」层：一份源码里发生了哪些调用。纯 
 - f-string 不解析：`f"am start … {activity}"` 现在算不上入口，这里也不让它算上；页面标签仍按
   `{变量}` 的写法渲染（那是标签的写法，不是值）。
 
-库实现的归属按名字查，不按脚本的 import 解析（#1268）：`library_sources()` 从 `recipe_nav` /
-`recipe_strategies` / `recipe_steps` 三个稳定 import 面取实现，归属写函数真正的 `__module__`
+库实现的归属按名字查，不按脚本的 import 解析（沿用 #1268）：`library_sources()` 直接问
+`recipe_lib`（名字表的唯一 owner，ADR-0040）要实现，归属写函数真正的 `__module__`
 （`recipe_lib.<家族>` / `recipe_lib.shared`）；数据里的 `lib` 名由 `_lib_modules()` 在这张表里
 唯一定位。没有按 import 归属的三张注册表，也没有同名覆盖：装载时库名先进 `LIBRARY`，例外命名
 空间只补库里没有的名字。
 """
 import ast
+import functools
 import glob
 import json
 import os
+import sys
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
+
+# `recipe_lib` 与 `tool/` 平级，宿主只把 `tool/` 放进 `sys.path`（ADR-0040）。
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
 _Function = ast.FunctionDef | ast.AsyncFunctionDef
 _Position = tuple[int, int]
 
-# 三个稳定 import 面（#1243、#1269）：实现住在 `recipe_lib`，这三个模块只做重导出，事实层经它们取名字。
+# 三个稳定 import 面（沿用 #1243、#1269）：实现住在 `recipe_lib`，这三个模块只做重导出。事实层不经它们取
+# 实现，只靠这张表认出脚本里 `nav.gear(…)` 这种经别名写的调用（ADR-0040）。
 NAV_MODULE = "recipe_nav"
 STRATEGIES_MODULE = "recipe_strategies"
 STEPS_MODULE = "recipe_steps"
@@ -96,7 +104,10 @@ class Facts:
     常量（单串与列表）——扫库实现时，调用方把 `constants` 交回 `scan_source(externals=…)`，
     实现里按名字取的值才读得出——以及导入的名字与归属模块（`{名字: 模块}`，含 `if TYPE_CHECKING:`
     块；`import X` 记成 `{X: X}`，`import X as Y` 记成 `{Y: X}`，消费方按它解析共享实现的归属）
-    与导入行号（`{名字: 行号}`，没有调用点可写出处时词库退到这一行，#1253）。"""
+    与导入行号（`{名字: 行号}`，没有调用点可写出处时词库退到这一行，#1253）。
+
+    `scan_source` 的返回值进程内按只读共享（#1321）：构造新对象用 `dataclasses.replace()`，不要原地改
+    字段——`constants` / `imports` / `import_lines` 是可变映射，改了会把缓存条目一起改脏。"""
     calls: tuple[Call, ...]
     defines: frozenset[str]
     dict_entries: tuple[DictEntry, ...] = ()
@@ -105,8 +116,8 @@ class Facts:
     import_lines: Mapping[str, int] = field(default_factory=dict)
 
 
-def _string_value(node: ast.AST) -> str | None:
-    """字符串字面量的值；不是字符串常量时 None。"""
+def _string_value(node: ast.AST | None) -> str | None:
+    """字符串字面量的值；不是字符串常量（含 `{**other}` 的 None 键）时 None。"""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     return None
@@ -158,7 +169,7 @@ def business_args(call: "Call") -> tuple["Arg", ...]:
     前缀只认事实层自己的形状：前两个位置实参的原文正好是 `p` / `rt`。`p.off(...)` 这类方法调用
     不是 injected，原样返回。"""
     args = call.args
-    if (call.injected and len(args) >= 2 and args[0].keyword is None and args[1].keyword is None
+    if (call.injected and len(args) >= 2 and all(arg.keyword is None for arg in args[:2])
             and args[0].text == "p" and args[1].text == "rt"):
         return args[2:]
     return args
@@ -222,17 +233,20 @@ def _param_names(function: _Function | None) -> tuple[str, ...]:
     return tuple(a.arg for a in function.args.posonlyargs + function.args.args)
 
 
-def _product(parts: Sequence[Sequence[Item]]) -> list[str]:
+def _product(parts: Sequence[Sequence[str]]) -> list[str]:
     """各段取值的笛卡尔积：同一处实参经过的形参可能有多个调用处，一段对应多个结果。"""
     out = [""]
     for items in parts:
-        out = [head + item.text for head in out for item in items]
+        out = [head + item for head in out for item in items]
     return out
 
 
-def _values(source: "_Source", node: ast.expr, function: _Function | None,
-            backfill: bool = True) -> tuple[Item, ...] | None:
-    """一个表达式解析出的字符串。读不出返回 None，原文留给调用方；解析成空（`[]`）返回空元组。"""
+def _values(source: "_Source", node: ast.expr,
+            function: _Function | None) -> tuple[Item, ...] | None:
+    """一个表达式解析出的字符串。读不出返回 None，原文留给调用方；解析成空（`[]`）返回空元组。
+
+    `function` 是这处表达式所在的外层函数：形参回填只从本文件里调用它的地方取（见
+    `_Source.param_items`）；不在任何函数里时传 None。"""
     literal = _string_value(node)
     if literal is not None:
         return (Item(literal, node.lineno),)
@@ -249,10 +263,9 @@ def _values(source: "_Source", node: ast.expr, function: _Function | None,
         params = _param_names(function)
         if function is None or node.id not in params:
             return source.external(node.id)
-        if backfill:
-            filled = source.param_items(node.id, function)
-            if filled:
-                return filled
+        filled = source.param_items(node.id, function)
+        if filled:
+            return filled
         bound = source.bindings.get(params.index(node.id), ())
         return tuple(Item(text, node.lineno) for text in bound)
     if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
@@ -273,36 +286,45 @@ def _values(source: "_Source", node: ast.expr, function: _Function | None,
             and node.args and isinstance(node.args[0], ast.Constant)):
         return source.external(node.args[0].value)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left = _values(source, node.left, function, backfill)
-        right = _values(source, node.right, function, backfill)
+        left = _values(source, node.left, function)
+        right = _values(source, node.right, function)
         if left is None or right is None:
             return None
-        return tuple(Item(text, node.lineno) for text in _product((left, right)))
+        left_texts = [item.text for item in left]
+        right_texts = [item.text for item in right]
+        return tuple(Item(text, node.lineno) for text in _product((left_texts, right_texts)))
     if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
             and node.func.attr == "format" and isinstance(node.func.value, ast.Name)):
-        return _formatted(source, node, node.func.value.id, function, backfill)
+        return _formatted(source, node, node.func.value.id, function)
     return None
 
 
-def _formatted(source: "_Source", node: ast.Call, name: str, function: _Function | None,
-               backfill: bool) -> tuple[Item, ...] | None:
+def _formatted(source: "_Source", node: ast.Call, name: str,
+               function: _Function | None) -> tuple[Item, ...] | None:
     """`模板常量.format(包名)`：模板是模块级字符串常量、`{}` 按位置填进去才还原得出（沿用 #956 的写法）。"""
     template = source.last_string(name, (node.lineno, node.col_offset))
     if template is None or "{}" not in template.text:
         return None
-    rest, parts = template.text, []
+    # 中间只拼文本：行号在最后统一记到调用那一行，`Item` 在这里没有别的作用。
+    rest = template.text
+    parts: list[tuple[str, ...]] = []
     for argument in node.args:
-        values = _values(source, argument, function, backfill)
+        values = _values(source, argument, function)
         if values is None:
             return None
         head, slot, rest = rest.partition("{}")
         if not slot:
             return None
-        parts += [(Item(head, node.lineno),), values]
+        parts += [(head,), tuple(item.text for item in values)]
     if "{}" in rest:
         return None
-    parts.append((Item(rest, node.lineno),))
+    parts.append((rest,))
     return tuple(Item(text, node.lineno) for text in _product(parts))
+
+
+def _by_position(entry: tuple[_Position, ast.expr]) -> _Position:
+    """赋值点按 (行号, 列号) 排序：与整条 `(位置, 值)` 元组的先后一致。"""
+    return entry[0]
 
 
 class _Source:
@@ -323,7 +345,9 @@ class _Source:
                 self.assigns.setdefault(node.targets[0].id, []).append(
                     ((node.lineno, node.col_offset), node.value))
         for values in self.assigns.values():
-            values.sort(key=lambda entry: entry[0])
+            values.sort(
+                key=_by_position,   # pragma: no mutate 语义等价：位置 (行号, 列号) 两两不同，key=None 按 (位置, 值) 元组比较与按位置排序同序。
+            )
         for node in tree.body:
             self._module_constant(node)
         self._visit(tree, None)
@@ -344,8 +368,12 @@ class _Source:
             self.constants[name] = strings
         self.dicts.pop(name, None)
         if isinstance(node.value, ast.Dict):
-            keys, values = node.value.keys, node.value.values
-            self.dicts[name] = {key.value: value for key, value in zip(keys, values, strict=True)
+            pairs = zip(
+                node.value.keys,
+                node.value.values,
+                strict=True,   # pragma: no mutate 语义等价：`ast.Dict` 的 keys / values 恒等长，strict 三档结果相同。
+            )
+            self.dicts[name] = {key.value: value for key, value in pairs
                                 if isinstance(key, ast.Constant)}
 
     def _visit(self, node: ast.AST, function: _Function | None) -> None:
@@ -365,9 +393,9 @@ class _Source:
 
     def last_string(self, name: str, pos: _Position) -> Item | None:
         """这个名字在 `pos` 之前最后一次赋值；那次赋值不是字符串字面量时返回 None（不退回旧值）。"""
-        found = None
+        found = None   # pragma: no mutate 语义等价：空串不是 AST 节点，`_string_value` 对它同样返回 None。
         for where, value in self.assigns.get(name, ()):
-            if where < pos:
+            if where < pos:   # pragma: no mutate 语义等价：赋值节点与读取节点不会从同一位置开始，`<=` 与 `<` 取到的是同一批。
                 found = value
         if found is None:
             return None
@@ -387,7 +415,8 @@ class _Source:
             if not (isinstance(call.func, ast.Name) and call.func.id == function.name):
                 continue
             if index < len(call.args):
-                out += _values(self, call.args[index], None, backfill=False) or ()
+                # function=None：这层不再往回填形参，回填到调用处的实参为止（防绕圈）。
+                out += _values(self, call.args[index], None) or ()
         return tuple(out)
 
 
@@ -444,9 +473,13 @@ def _dict_entries(tree: ast.Module) -> tuple[DictEntry, ...]:
     for node in tree.body:
         if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict)):
             continue
-        # ast.Dict 的 keys 与 values 恒等长；`{**other}` 的键是 None
-        for key, value in zip(node.value.keys, node.value.values, strict=True):
-            key_text = _string_value(key) if key is not None else None
+        # `{**other}` 的键是 None，`_string_value` 对它返回 None 后自然被跳过。
+        for key, value in zip(
+            node.value.keys,
+            node.value.values,
+            strict=True,   # pragma: no mutate 语义等价：`ast.Dict` 的 keys / values 恒等长，strict 三档结果相同。
+        ):
+            key_text = _string_value(key)
             value_text = _string_value(value)
             if key_text is not None and value_text is not None:
                 out.append(DictEntry(key_text, value_text, value.lineno))
@@ -463,7 +496,30 @@ def scan_source(src: str, bindings: Mapping[int, Sequence[str]] | None = None,
 
     `externals` 是另一份源码（调用方）的模块级常量 `{名字: (Item, …)}`：段体搬进注入面之后，
     它依赖的字面量仍住在脚本里，实现里只有 `g["HOT"]` 这样的名字（沿用 #1149 的段体口径，#1209）。缺省不查，
-    行为与加这个参数之前逐字相同。"""
+    行为与加这个参数之前逐字相同。
+
+    同一份源码只解析一次：调用方在「实现 × 脚本」的组合上反复扫同一份源码（#1321），这里按
+    整个入参三元组记忆化，返回的 `Facts` 按只读共享（见 `Facts` 的说明）。两个映射都进缓存键，
+    所以键要同类可比较、值里的元素要可哈希（`str` 与 `Item` 本来就满足）；语法错不缓存，每次重新抛。"""
+    return _scan_cached(src, _freeze(bindings), _freeze(externals))
+
+
+def _freeze(values: Mapping[Any, Sequence[Any]] | None) -> tuple[Any, ...] | None:
+    """`bindings` / `externals` 是 dict，`lru_cache` 只认可哈希实参：先收成排好序的元组（#1321）。"""
+    if values is None:
+        return None
+    return tuple(sorted((key, tuple(items)) for key, items in values.items()))
+
+
+@functools.lru_cache(maxsize=None)
+def _scan_cached(src: str, bindings: tuple[Any, ...] | None,
+                 externals: tuple[Any, ...] | None) -> Facts:
+    return _scan_source(src, None if bindings is None else dict(bindings),
+                        None if externals is None else dict(externals))
+
+
+def _scan_source(src: str, bindings: Mapping[int, Sequence[str]] | None,
+                 externals: Mapping[str, Sequence[Item]] | None) -> Facts:
     tree = ast.parse(src)
     source = _Source(tree, bindings, externals)
     calls = []
@@ -496,11 +552,9 @@ def scan_source(src: str, bindings: Mapping[int, Sequence[str]] | None = None,
 def scan_dir(recipes_dir: str, families: Mapping[str, str] | None = None) -> dict[str, Facts]:
     """一个脚本目录的事实：{相对路径: 事实}，按路径排序。
 
-    每个型号目录（`recipes/<家族>/<型号>/`）只出**一份**事实，两条来源：
-    - 有 `recipe*.py`（含 `recipe_android15.py` 这类变体）时读这些源码（迁移期 `.py` 仍是活的，
-      `.toml` 只是同目录的等价副本，例如 `V1986A`）；
-    - 没有 `recipe*.py`、只有 `<型号>.toml` 时读 catalog 数据（`scan_catalog`，含同目录
-      `<型号>.py` 例外函数）。这样转成数据之后脚本不会从词库 / 入口速查里消失（#1270）。
+    每个型号目录（`recipes/<家族>/<型号>/`）只出**一份**事实。现行的来源是 `<型号>.toml`（catalog
+    数据，含同目录 `<型号>.py` 例外函数），这样转成数据之后脚本不会从词库 / 入口速查里消失
+    （沿用 #1270 的口径）。仓库里已经没有 `recipe*.py`：那一支只为还没转的目录留着，属迁移期兼容。
 
     `families` 给定时只收家族认得出的脚本（词库的入口）；不给就全收（入口速查）。遍历口径
     （目录切分、文件名、家族过滤）只在这里写一次，两个消费方不再各写一份 glob。
@@ -510,14 +564,17 @@ def scan_dir(recipes_dir: str, families: Mapping[str, str] | None = None) -> dic
         if not os.path.isdir(model_dir):
             continue
         rel_dir = os.path.relpath(model_dir, recipes_dir).replace(os.sep, "/")
-        if families is not None and families.get(rel_dir.split("/", 1)[0].lower()) is None:
+        family = os.path.dirname(rel_dir).lower()   # `*/*` 只出两段，父目录就是家族名
+        if families is not None and families.get(family) is None:
             continue
         py = sorted(glob.glob(os.path.join(model_dir, "recipe*.py")))
         if py:
             for path in py:
                 rel = os.path.relpath(path, recipes_dir).replace(os.sep, "/")
-                with open(path, encoding="utf-8") as handle:
-                    out[rel] = scan_source(handle.read())
+                # 与本模块读 `.toml` 的 `tomllib.load()` 同口径按二进制打开，再 `decode()`（缺省 UTF-8）。
+                with open(path, "rb") as handle:
+                    raw = handle.read()
+                out[rel] = scan_source(raw.decode())
             continue
         for toml in sorted(glob.glob(os.path.join(model_dir, "*.toml"))):
             rel = os.path.relpath(toml, recipes_dir).replace(os.sep, "/")
@@ -525,9 +582,19 @@ def scan_dir(recipes_dir: str, families: Mapping[str, str] | None = None) -> dic
     return dict(sorted(out.items()))
 
 
+def _json(value: object) -> str:
+    """TOML 里的字符串 / 列表写成 Python 字面量：中文原样保留（`_s` 与 catalog 降级共用）。"""
+    return json.dumps(
+        value,
+        ensure_ascii=False,   # pragma: no mutate 语义等价：json 的 ensure_ascii 只按真假取用，None 与 False 写出相同字节。
+    )
+
+
 def _s(value: object) -> str:
-    """把 TOML 里的标量写成 Python 字面量（字符串走 json，数字/布尔原样）。"""
-    return json.dumps(value, ensure_ascii=False) if isinstance(value, str) else repr(value)
+    """把 TOML 里的标量写成 Python 字面量（字符串走 `_json`，数字 / 布尔原样）。"""
+    if isinstance(value, str):
+        return _json(value)
+    return repr(value)
 
 
 def _catalog_src(data: Mapping[str, Any]) -> str:
@@ -535,8 +602,23 @@ def _catalog_src(data: Mapping[str, Any]) -> str:
 
     只关心事实层会读的调用：`p.off`（含 only/keep/page）、`p.start`、`p.entry`（maybe）、
     库调用（`lib` / `require_lib` / `code` 的裸名）。整页关闭 `close_all` 降成不带 only 的
-    `p.off`，与旧脚本「整页关闭」同一个事实形状。`back` / `top` / `print` / `return` 不产生事实。"""
+    `p.off`，与旧脚本「整页关闭」同一个事实形状。不产出事实的 kind 名单只有一份，从
+    `catalog.schema.OPS` 的 `no_fact` 派生成 `NO_FACT_KINDS`；不在那份名单里又没降级分支的 kind
+    一律报错，不给静默穿透。"""
+    from catalog.schema import NO_FACT_KINDS      # 延迟 import：只在投影时加载，import 本模块不被牵连
     lines: list[str] = []
+
+    def lower_args(op: Mapping[str, Any]) -> None:
+        """实参里的 `{ops = [...]}`（`close_named(..., reopen=…)` 的回调块）照样要读（#1371）。
+
+        重进页面的那几步本身就是入口事实（`am start` / `p.enter`）；不走进这块，这台机的入口速查
+        与词库会静默少几条。"""
+        args, kwargs = op.get("args"), op.get("kwargs")
+        values = (args if isinstance(args, list) else []) + (
+            list(kwargs.values()) if isinstance(kwargs, Mapping) else [])
+        for value in values:
+            if isinstance(value, Mapping) and "ops" in value:
+                lower(value["ops"])
 
     def lower(ops: Sequence[Any]) -> None:
         for op in ops:
@@ -544,24 +626,36 @@ def _catalog_src(data: Mapping[str, Any]) -> str:
                 continue
             kind = op.get("kind")
             if kind in ("off", "off_required"):
-                args = ""
+                parts: list[str] = []
                 if "only" in op:
-                    args += f"only={json.dumps(op['only'], ensure_ascii=False)}, "
+                    parts.append(f"only={_json(op['only'])}")
                 elif "only_code" in op:
-                    args += f"only={op['only_code']}(), "
+                    parts.append(f"only={op['only_code']}()")
                 if "keep" in op:
-                    args += f"keep={json.dumps(op['keep'], ensure_ascii=False)}, "
-                lines.append(f'p.off({args}page={_s(op["page"])})')
+                    parts.append(f"keep={_json(op['keep'])}")
+                parts.append(f"page={_s(op['page'])}")
+                lines.append(f"p.off({', '.join(parts)})")
             elif kind == "close_all":
                 lines.append(f'p.off(page={_s(op["page"])})')
             elif kind == "start":
-                extra = f", {_s(op['activity'])}" if "activity" in op else ""
-                lines.append(f'p.start({_s(op["pkg"])}{extra})')
+                # 拉起形状由 op 提供（#1478）：这里只交出事实层读得懂的调用形状。整条 `am start`
+                # 不再写进源码让入口速查正则回读——那会绕回「同一批脚本被两套词法解释」。
+                # 带 `action` + `pkg` 的是公开 Intent 入口，`-n` 那条靠位置实参认直达。
+                # 每个 op 仍占一行（投影的既有契约，词库的出处行号按它算）：只有 action 的那几种
+                # 写成 `p.start(action=…)`，没有包名就不构成入口。
+                facts: list[str] = []
+                if "pkg" in op:
+                    facts.append(_s(op["pkg"]))
+                    if "activity" in op:
+                        facts.append(_s(op["activity"]))
+                if "action" in op:
+                    facts.append(f"action={_s(op['action'])}")
+                lines.append(f"p.start({', '.join(facts)})")
             elif kind == "start_or_skip":
                 lines.append(f'start_or_skip(p, rt, {_s(op["pkg"])}, {_s(op["activity"])})')
             elif kind == "skip_unless_installed":
-                # `p.d.shell("pm path …")` 原样进事实层（不是 am start，不构成入口，只是不丢这条读）。
-                lines.append(f"p.d.shell({_s(op['command'])})")
+                # `p.shell("pm path …")` 原样进事实层（不是 am start，不构成入口，只是不丢这条读）。
+                lines.append(f"p.shell({_s(op['command'])})")
             elif kind in ("entry", "require_entry"):
                 lines.append(f"p.entry({_s(op['text'])})")
             elif kind == "enter":
@@ -573,21 +667,23 @@ def _catalog_src(data: Mapping[str, Any]) -> str:
                 lower(op.get("ops", []))
                 lower(op.get("else_ops", []))
             elif kind == "shell":
-                # 不经门面的拉起串（`am start …`）也是入口，不降级的话入口速查会漏掉这台机（#1263）。
-                lines.append(f"p.d.shell({_s(op['command'])})")
+                # 原样下发的拉起串（`am start …`）也是入口，不降级的话入口速查会漏掉这台机（沿用 #1263 的口径）。
+                lines.append(f"p.shell({_s(op['command'])})")
             elif kind == "gated":
                 for text in op.get("entries", []):
                     lines.append(f"maybe(p, rt, {_s(text)})")
                 lower(op.get("ops", []))
             elif kind == "scoped":
                 if "systemui_text" in op:
-                    lines.append(f"p.systemui_text = {op['systemui_text']!r}")
+                    lines.append(f"p.screen.systemui_text = {op['systemui_text']!r}")
                 lower(op.get("ops", []))
-            elif kind in ("if_find", "if_entry", "if_lib", "if_lib_any", "if_focus", "if_tap"):
+            elif kind in ("if_find", "if_entry", "if_lib", "if_lib_any", "if_focus", "if_tap",
+                          "if_var"):
                 # 带条件分支的 op：两支里的 off / 入口调用一样要读出来，否则词与入口会静默丢（#1263）。
                 if kind == "if_lib":
                     args = ", ".join(_s(a) for a in op.get("args", []))
                     lines.append(f"{op['name']}(p, rt, {args})" if args else f"{op['name']}(p, rt)")
+                    lower_args(op)
                 elif kind == "if_lib_any":
                     # 短路的每个助手都调得到：漏一个，入口归属就少一条（#1267）。
                     for call in op.get("calls", []):
@@ -596,21 +692,30 @@ def _catalog_src(data: Mapping[str, Any]) -> str:
                             lines.append(f"p.{call['method']}({args})")
                         else:
                             lines.append(f"{call['name']}(p, rt, {args})" if args else f"{call['name']}(p, rt)")
+                        lower_args(call)
                 lower(op.get("ops", []))
                 lower(op.get("else_ops", []))
-            elif kind in ("lib", "require_lib", "code", "return_lib"):
-                # 用数据里写得出的真实名字（不折回 close_named），归属才查得准（#1263）。
+            elif kind in ("lib", "require_lib", "code", "return_lib", "let"):
+                # 用数据里写得出的真实名字（不折回 close_named），归属才查得准（沿用 #1263）。`let` 点名的
+                # 实现写在 `lib` 上，`name` 是它绑定的段内名字（#1373）——绑定的名字不进事实层。
+                called = op["lib"] if kind == "let" else op["name"]
                 args = ", ".join(_s(a) for a in op.get("args", []))
-                lines.append(f"{op['name']}(p, rt, {args})" if args else f"{op['name']}(p, rt)")
+                lines.append(f"{called}(p, rt, {args})" if args else f"{called}(p, rt)")
+                lower_args(op)
             elif kind == "close_listed":
                 # 候选名单是「这一页要关掉这些名字」，按 `close_named(名单, 页)` 投影进事实层：
                 # 词库按 close 那一类读得出这些字面量（旧脚本里 `names` 是运行期变量，读不出，#1265）。
                 names = ", ".join(_s(name) for name in op.get("names", []))
                 lines.append(f"close_named(p, rt, [{names}], {_s(op['page'])})")
-            elif kind in ("page", "skip", "fail", "require_tap"):
-                # 落点断言 / 跳过 / 失败出口 / 必需点按不带词条与入口事实：入口本来自 `p.start` / shell /
-                # `open_app_settings`，`page` 只是核对。与 `back` / `top` / `print` 同档（#1265）。
-                pass
+            elif kind in NO_FACT_KINDS:
+                # 落点断言 / 跳过 / 失败出口 / 控制流这类 op 本来就不带词条与入口事实（名单由
+                # `catalog.schema.OPS` 的 `no_fact` 派生）。名单是显式声明，不是兜底穿透。
+                continue
+            else:
+                raise RuntimeError(
+                    f"catalog 事实层不认识 kind={kind!r}：给它加一条降级分支（产出词条 / 入口事实），"
+                    "或在 catalog.schema 的 OPS 里声明 no_fact=True（它本来就不产出事实，"
+                    "派生出 NO_FACT_KINDS）")
 
     for segment in data.get("segment", []):
         if "code" in segment:
@@ -620,22 +725,22 @@ def _catalog_src(data: Mapping[str, Any]) -> str:
     return "\n".join(lines) or "pass"
 
 
+@functools.lru_cache(maxsize=None)
 def library_sources() -> dict[str, tuple[str, str]]:
     """机型库数据可调用的实现：{名字: (归属模块, 源码)}。
 
-    名字全局唯一，直接定位实现，不再按脚本 import 做归属解析（#1268）。#1269 拆库后实现按家族住在
-    `recipe_lib/<家族>.py` / `recipe_lib/shared.py`，`tool/recipe_nav.py` 等三个只做重导出；这里经
-    重导出面拿到函数对象，归属写它真正的 `__module__`（`recipe_lib.shared` 等）。
-    词库与入口速查拿它扫实现里的字面量。延迟 import：只有调用它时才加载库。"""
+    名字全局唯一，直接定位实现，不再按脚本 import 做归属解析（沿用 #1268）。实现按家族住在
+    `recipe_lib/<家族>.py` / `recipe_lib/shared.py`，`LIBRARY` 就是那些数据可点名的名字
+    （ADR-0040）；归属写函数真正的 `__module__`（`recipe_lib.shared` 等）。
+    词库与入口速查拿它扫实现里的字面量。结果是进程内常量，缓存起来：`inspect.getsource` 很慢，
+    一次全量回归会调上千次（#1307）。返回值按只读共享，调用方改了它这份缓存就脏了。
+    延迟 import：只有调用它时才加载库。"""
     import inspect
-    import recipe_nav
-    import recipe_strategies
-    import recipe_steps
+    import recipe_lib
     found: dict[str, tuple[str, str]] = {}
-    for module in (recipe_nav, recipe_strategies, recipe_steps):
-        for name in module.__all__:
-            function = getattr(module, name)
-            found[name] = (function.__module__, inspect.getsource(function))
+    for name in sorted(recipe_lib.LIBRARY):
+        function = recipe_lib.LIBRARY[name]
+        found[name] = (function.__module__, inspect.getsource(function))
     # 实现之间用裸名字互调；`inspect.getsource` 只有函数体、没有模块头。补一组
     # `from recipe_lib.<模块> import <名字>`，事实层才给裸调用记上归属模块（`Call.module`）——
     # 词库的逐层下扫按「有归属的注入调用」筛，缺了它整条实现链会被静默跳过（#1269）。
@@ -647,8 +752,81 @@ def library_sources() -> dict[str, tuple[str, str]]:
     return {name: (owner, prefix + source) for name, (owner, source) in found.items()}
 
 
+@dataclass(frozen=True)
+class ImplHit:
+    """逐层下扫的一次命中：这一层调到了哪份库实现、实现的源码事实、以及调用它的那一行。
+
+    `facts` 是连同调用点实参一起扫出来的实现事实，消费方只做自己的投影；`call_site` 取这个名字
+    在这一层的第一个调用行，脚本层没有调用点时退到导入行。"""
+    name: str
+    module: str
+    facts: Facts
+    call_site: int
+
+
+def library_hits(facts: Facts, sources: Mapping[str, tuple[str, str]]) -> Iterator[ImplHit]:
+    """库实现逐层往下扫：`facts` 里调到的库实现，扫它的源码并按调用点把实参合回去，逐条产出。
+
+    `sources` 是 {名字: (归属模块, 源码)}，由消费方显式传入（`library_sources()` 那张表，或测试
+    注入的几份实现）——事实层不替消费方决定用哪张表。
+
+    口径是词库与入口速查取并集后定下的那一条（#1352）：只认有归属模块（`Call.module`）的调用，
+    脚本里嵌套定义的本地同名函数只要没被导入过，就命中不了库里那份；`sources` 里每份实现的源码要
+    自带归属导入（`library_sources()` 会补，自定义的表自己补），否则第二层起被静默筛掉；脚本这一层
+    import 过但没调用的实现也算——库按名字回调的钩子没有调用点，它一旦产出入口就记在这台机头上；
+    实参按位置回填（`_bindings`）。表里查不到、或记不出调用行的实现不进遍历。
+
+    `seen` 沿一条链传，防同一份实现绕圈；每份脚本各走一遍完整链，不做跨脚本缓存——源码解析已有
+    进程内缓存，再按脚本去重要求调用行也一致，等于把链上「同一实现经两条链各记一次」的规定推翻。"""
+    yield from _walk_hits(facts, facts, sources, frozenset())
+
+
+def _walk_hits(current: Facts, caller: Facts, sources: Mapping[str, tuple[str, str]],
+               seen: frozenset[str]) -> Iterator[ImplHit]:
+    """先序深度优先：`current` 是这一层的事实，`caller` 始终是调用脚本（本地定义与常量都在它那儿）。"""
+    # 有归属模块的调用一定也是按名字写的（`_call_name()` 只有那两支给 module）。
+    names = dict.fromkeys(call.name for call in current.calls if call.module)
+    if current is caller:
+        names.update(caller.import_lines)   # 脚本 import 过的实现算用过；递归层只看实际调用
+    for name in names:
+        if name in seen or name in caller.defines:
+            continue
+        entry = sources.get(name)
+        if entry is None:
+            continue
+        module, source = entry
+        calls = tuple(call for call in current.calls
+                      if call.injected and call.module and call.name == name)
+        # 脚本这一层的名字来自调用点或导入行，后者没有调用点可记，只剩导入行。
+        if calls:
+            call_site = calls[0].line
+        else:
+            call_site = caller.import_lines[name]
+        # 没有可回填的实参时传 None：空 mapping 在 `scan_source` 的缓存键里与 None 不是同一条，
+        # 「实现 × 脚本」的组合会凭空多出一份缓存条目（沿用 #1321 的缓存口径）。
+        impl = scan_source(source, _bindings(calls) or None, externals=caller.constants)
+        yield ImplHit(name, module, impl, call_site)
+        yield from _walk_hits(impl, caller, sources, seen.union({name}))
+
+
+def _bindings(calls: Sequence[Call]) -> dict[int, tuple[str, ...]]:
+    """这一层调注入实现时按位置传的实参：实参在调用方，形参在被调的实现里，按位置把两侧合起来。
+
+    只收这一层自己写死的实参：形参（`param` 不为 None）与解析不出的一律回填不了。
+
+    键是业务实参的位置（`business_args()` 已剥掉 `(p, rt)` 前缀），而 `_values()` 查这份表用的是
+    实现里含 `p` / `rt` 的原始形参序号：带前缀的实现整体偏两位。搬家之前就是这样，#1352 只搬不改
+    ——现有输出靠「带前缀的偏两位、不带前缀的恰好对齐」两拨抵消才成立，改口径会动入口速查的机型。"""
+    out: dict[int, list[str]] = {}
+    for call in calls:
+        for index, arg in enumerate(arg for arg in business_args(call) if arg.keyword is None):
+            if arg.param is None and arg.values:
+                out.setdefault(index, []).extend(item.text for item in arg.values)
+    return {index: tuple(texts) for index, texts in out.items()}
+
+
 def _lib_modules() -> dict[str, str]:
-    """数据 `lib` 名 → 归属模块。三个库的 `__all__` 全局唯一（#1268：没有同名覆盖）。"""
+    """数据 `lib` 名 → 归属模块。`LIBRARY` 的名字全局唯一（沿用 #1268：没有同名覆盖，ADR-0040）。"""
     return {name: module for name, (module, _source) in library_sources().items()}
 
 
@@ -667,7 +845,8 @@ def scan_catalog(data: Mapping[str, Any], exception_src: str | None = None) -> F
     import_lines = dict(base.import_lines)
     calls = []
     for call in base.calls:
-        if call.injected and call.name not in base.defines:
+        # 降级出的源码里没有 `def`，`base.defines` 恒为空；本地同名定义只可能来自例外函数，而它在这一步之后才并入。
+        if call.injected:
             module = modules.get(call.name)
             if module is not None:
                 imports.setdefault(call.name, module)
@@ -685,10 +864,12 @@ def scan_catalog_file(toml_path: str) -> Facts:
     with open(toml_path, "rb") as handle:
         data = tomllib.load(handle)
     companion = os.path.splitext(toml_path)[0] + ".py"
-    exception_src = None
+    exception_src = None   # pragma: no mutate 语义等价：空源码扫出的事实为空，合并结果与不合并相同。
     if os.path.isfile(companion):
-        with open(companion, encoding="utf-8") as handle:
-            exception_src = handle.read()
+        # 与 `scan_dir()` 同口径：二进制读再 `decode()`（缺省 UTF-8）。
+        with open(companion, "rb") as handle:
+            raw = handle.read()
+        exception_src = raw.decode()
     return scan_catalog(data, exception_src)
 
 

@@ -6,7 +6,7 @@
 3. menu：人工路径，与 docs/清单 一致，前两档都不行时照它走。
 
 「分组」是按开关归属分的一档（系统广告、应用商店、浏览器…），也是家族内的键（见 CONTEXT.md）；
-机型脚本里 `@step` 的段落就是脚本覆盖到的那些分组，同名但覆盖面更小。
+机型脚本里每个段（`[[segment]]` 的 `name`）就是脚本覆盖到的那些分组，同名但覆盖面更小。
 
 条目全部来自已有机型脚本与清单的实测记录：每条直达页面、每个搜索词都要在某个机型脚本里用过，
 或在 docs/清单 里写着（tests/test_entries.py 守着）。哪些机型用过由 `used_by()` 从脚本现算，不在这里手写。
@@ -25,11 +25,15 @@ FAMILY = {
     "oppo": "oppo", "oneplus": "oppo", "realme": "oppo",
     "vivo": "vivo", "iqoo": "vivo",
     "honor": "honor", "huawei": "huawei", "meizu": "meizu", "samsung": "samsung",
+    # 卓易 FreemeOS 的两个贴牌线：酷派 CPDAY3 读 coolpad，#455 那台读 5g，两台 `ro.build.freeme.label` 一致。
+    # 家族名本身也要在表里：`recipe_source.scan_dir()` 按目录名过滤，缺这一行时 `recipes/freeme/` 的脚本
+    # 会被词库与同族参考静默丢掉。
+    "freeme": "freeme", "coolpad": "freeme", "5g": "freeme",
 }
 
 # 家族在文档里的写法。
 LABEL = {"xiaomi": "小米", "oppo": "OPPO", "vivo": "vivo", "honor": "荣耀",
-         "huawei": "华为", "meizu": "魅族", "samsung": "三星"}
+         "huawei": "华为", "meizu": "魅族", "samsung": "三星", "freeme": "卓易 FreemeOS"}
 
 # 没有主题商店的小米 / 红米机型上，主题管理包的代理页会被系统转去这两个包：应用商店详情页
 # 或桌面。落在这里说明主题设置不可达，段体按跳过收尾（#902）。
@@ -248,11 +252,21 @@ ENTRIES = {
             menu="设置 → 应用程序通知 → 选择应用 → 通知类别 → 分组名 → 渠道名",
             note="One UI 4 首层没有渠道行，chan-off 停在这一层报「同名 0 行」，只能照清单手动关"),
     },
+    "freeme": {
+        "安全管家": Entry(
+            menu="安全管家 → 设置 → 关于我们 → 个性化广告",
+            direct=(Direct("com.freeme.secureguard", "com.zhuoyi.security.lite.SC_SettingActivity", ""),),
+            note="裸启动 com.freeme.secureguard 会被转到 ...SC_SettingActivity，按包名判「没进前台」，"
+                 "所以直达写转过去的那一页；「个性化广告」在 关于我们（AboutMeActivity）里，本机点开关本体与"
+                 "行标题都不动、无确认框，见 docs/清单/FreemeOS.md（CPDAY3，#1293）"),
+    },
 }
 
 
 def family(brand):
-    return FAMILY.get((brand or "").strip().lower(), "")
+    if not brand:
+        return ""
+    return FAMILY.get(brand.strip().lower(), "")
 
 
 def lookup(brand, group):
@@ -292,12 +306,15 @@ def source_key(d):
     return ("direct", d.pkg, full(d.pkg, d.activity))
 
 
+# 裸启动输出里判定失败的子串：大小写不敏感，`Error` / `error` 都算。
+_SHELL_ERROR = re.compile(r"Error|Exception", re.I)
 # 一条拉起命令里的页面与公开 Intent：脚本里的几种写法（字面量、拼接变量、模板常量的
 # `.format(…)`）由事实层先把字符串还原出来，这里只认还原后的整条命令。
 _AM_PAGE = re.compile(r"am start\b[^\n]*?-n\s+([\w.]+)/([\w.$]+)")
 _AM_INTENT = re.compile(r"am start\b[^\n]*?-a\s+([\w.]+)[^\n]*?-p\s+([\w.]+)")
-# 拉起入口的调用名：Phone.start 与共享的 start_or_skip 助手（沿用 #902）。
-_START_CALLS = frozenset({"p.start", "start_or_skip", "rt.start_or_skip"})
+# 拉起入口的调用名：Phone.start 与按 (包名, 页面名) 收实参的助手（沿用 #902、#1364、#1365、#1372）。
+_START_CALLS = frozenset({"p.start", "start_or_skip", "rt.start_or_skip", "direct_page",
+                          "direct_start", "global_search_entry", "store_settings_direct"})
 
 
 def _value(arg):
@@ -317,6 +334,11 @@ def _arg_of(call, index, keyword=None):
         return positional[index]
     if keyword is None:
         return None
+    return _kwarg(call, keyword)
+
+
+def _kwarg(call, keyword):
+    """只按关键字取的实参：`start` op 降级出的 `action=`（#1478）就是这一类，没有位置。"""
     for arg in call.args:
         if arg.keyword == keyword:
             return arg
@@ -338,6 +360,10 @@ def _scan_entries(facts, model, found):
             pkg, act = _value(_arg_of(call, 0)), _value(_arg_of(call, 1, "activity"))
             if pkg and act:
                 found.setdefault(("direct", pkg, full(pkg, act)), set()).add(model)
+            # `start` op 的公开 Intent（#1478）：`action` 只按关键字来，与 `-a … -p …` 同一条入口。
+            action = _value(_kwarg(call, "action"))
+            if pkg and action:
+                found.setdefault(("intent", action, pkg), set()).add(model)
         elif call.name == "p.setting":
             keyword = _value(_arg_of(call, 0))
             if keyword:
@@ -352,16 +378,6 @@ def _scan_entries(facts, model, found):
                 _scan_command(item.text, model, found)
 
 
-def _bindings(calls):
-    """脚本调注入助手时按位置传的实参：实参在脚本里、形参在实现里，事实层按位置把两侧合起来。"""
-    out = {}
-    for call in calls:
-        for index, arg in enumerate(arg for arg in recipe_source.business_args(call) if arg.keyword is None):
-            if arg.param is None and arg.values:
-                out.setdefault(index, []).extend(item.text for item in arg.values)
-    return {index: tuple(texts) for index, texts in out.items()}
-
-
 def used_by(recipes_dir):
     """{("direct", 包名, 完整页面名) 或 ("intent", 动作, 包名) 或 ("search", 关键词, 结果): {机型型号}}，
     从机型脚本源码现算。
@@ -372,13 +388,9 @@ def used_by(recipes_dir):
     `am start -a <action> -p <包名>` 这类公开 Intent 入口单记一档（#956）；
     经 `open_app_settings(包名, 页面, …)` 打开的那一类同样是直达（它包着 APP_SETTINGS 的 Intent）。
 
-    共享实现（`tool/recipe_nav.py` / `tool/recipe_strategies.py` / `tool/recipe_steps.py`）里的入口
-    也要算到调用它的机型：脚本本身或实现里按名字调用库函数时，事实层按 `Call.module` 逐层往下扫，
-    否则「用过的机型」会静默漏掉（沿用 #1153、#1212）。实现之间是普通函数调用（同模块裸名 /
-    跨模块 `nav.x`），不再有 import 归属表。
-    包名这类实参仍在脚本里（`app_settings(MARKET)`），形参在实现里，按位置把两侧合起来才还原得出
-    包名（沿用 #1154 的做法）；模块常量以 `externals` 交回去——实现里写成 `rt.constants['X']`（#1209）。
-    脚本本地同名定义优先，不扫库版。
+    共享实现（`recipe_lib/`）里的入口
+    也要算到调用它的机型（沿用 #1153、#1212）：底下几层由事实层的 `library_hits()` 逐层扫出来
+    （哪些实现、实参怎么回填、本地同名定义算谁的，口径都在那里），这里只管「一份事实里哪些算入口」。
 
     命令串只从调用的实参里取：变量、拼接与模板常量都还原得到，没被任何调用引用的字符串常量不算
     出处；语法错的脚本经事实层直接抛 `SyntaxError`，不再静默少算（沿用 #1195 的口径）。
@@ -390,27 +402,9 @@ def used_by(recipes_dir):
     for rel, facts in recipe_source.scan_dir(recipes_dir).items():
         model = rel.split("/")[1]
         _scan_entries(facts, model, found)
-        _scan_implementations(facts, facts, model, found, sources, facts.constants, frozenset())
+        for hit in recipe_source.library_hits(facts, sources):
+            _scan_entries(hit.facts, model, found)
     return found
-
-
-def _scan_implementations(current, caller, model, found, sources, constants, seen):
-    """库实现逐层往下扫：当前事实里调到的库实现，扫它的源码并按调用点把实参合回去。
-
-    `current` 是这一层的事实（脚本本身或上一层实现），`caller` 是调用脚本的事实（模块常量与本地定义
-    都在它那儿）。同名实现按名字只扫一次；`seen` 沿一条链传，防绕圈。"""
-    names = dict.fromkeys(call.name for call in current.calls if call.injected)
-    for name in names:
-        if name in seen or name in caller.defines:
-            continue
-        entry = sources.get(name)
-        if entry is None:
-            continue
-        _module, source = entry
-        calls = tuple(call for call in current.calls if call.injected and call.name == name)
-        impl = recipe_source.scan_source(source, _bindings(calls), externals=constants)
-        _scan_entries(impl, model, found)
-        _scan_implementations(impl, caller, model, found, sources, constants, seen | {name})
 
 
 def open_direct(p, d, settle=1.2):
@@ -425,19 +419,20 @@ def open_direct(p, d, settle=1.2):
         p.start(d.pkg, d.activity, settle=settle)
         return
     page = full(d.pkg, d.activity)
-    result = p.reader.shell(start_command(d))
-    if getattr(result, "exit_code", 0) or re.search(r"Error|Exception", result.output or "", re.I):
-        raise RuntimeError(f"无法打开 {page}：{(result.output or '').strip()[-200:]}")
+    result = p.shell(start_command(d))
+    output = result.output or ""
+    if result.exit_code or _SHELL_ERROR.search(output):
+        raise RuntimeError(f"无法打开 {page}：{output.strip()[-200:]}")
 
 
 def landed(p, d):
     """前台是不是就是这一页：包名与页面名都要对上。只比类名尾段会让别的 App 的同名页面命中，
     22 条直达里 20 条只有这一条判据。"""
-    focus = p.focus() or ""
-    if "/" not in focus:
+    focus = p.focus()
+    if not focus or "/" not in focus:
         return False
-    got_pkg, got_act = focus.split("/", 1)
-    got_act = full(got_pkg, got_act) if got_act.startswith(".") else got_act
+    got_pkg, got_act = focus.split("/", 1)  # pragma: no mutate：页面名本身不含 "/"，maxsplit 的各种写法同值（语义等价）
+    got_act = full(got_pkg, got_act)  # full() 自带 startswith(".") 判断，非点号页面名原样返回
     return got_pkg.lower() == d.pkg.lower() and got_act.lower() == full(d.pkg, d.activity).lower()
 
 
@@ -489,7 +484,7 @@ def speedups(recipes_dir):
             continue
         parts = os.path.relpath(f, recipes_dir).split(os.sep)
         if len(parts) != 3:
-            continue
+            continue  # pragma: no mutate：glob 的三层通配决定这里恒为三段，continue 换 break 不可达（不可达）
         family, model = parts[0], parts[1]
         if FAMILY.get(family.lower()) == family.lower():
             models.setdefault(family, set()).add(model)
@@ -513,7 +508,7 @@ def markdown(recipes_dir):
              "「用过的机型」从机型脚本里现算；没写机型的条目出自同品牌的手动清单。快应用按包名处理，不在这张表里。", ""]
     for fam, groups in ENTRIES.items():
         brands = "、".join(b for b, f in FAMILY.items() if f == fam)
-        lines += [f"## {LABEL.get(fam, fam)}（{brands}）", "",
+        lines += [f"## {LABEL[fam]}（{brands}）", "",
                   "| 分组 | 直达 | 设置搜索 | 菜单路径 | 注意 |", "|---|---|---|---|---|"]
         for name, e in groups.items():
             cells = []
@@ -523,7 +518,7 @@ def markdown(recipes_dir):
             direct = "<br>".join(cells) or "—"
             search = "<br>".join(
                 f"搜「{s.keyword}」点「{s.result}」" + (f"（位置：{s.path}）" if s.path else "")
-                + (f"（{'、'.join(sorted(used.get(('search', s.keyword, s.result), ())))}）"
+                + (f"（{'、'.join(sorted(used[('search', s.keyword, s.result)]))}）"
                    if used.get(("search", s.keyword, s.result)) else "")
                 for s in e.search) or "—"
             menu = e.menu + (f"（先拉起 `{e.app}`）" if e.app else "")
@@ -532,7 +527,7 @@ def markdown(recipes_dir):
     lines += ["## 可提速提示", "",
               "同家族里有机型的脚本用过这条直达，下面这些机型的脚本还没有。脚本未走这条直达 ≠ 缺陷："
               "页面可能没导出、版本不同或者没装这个 App，要换先真机试。", ""]
-    lines += [f"- {LABEL.get(fam, fam)} / {name} / {'、'.join(missing)} / {describe(d)}"
+    lines += [f"- {LABEL[fam]} / {name} / {'、'.join(missing)} / {describe(d)}"
               for fam, name, missing, d in speedups(recipes_dir)]
     lines.append("")
     return "\n".join(lines)

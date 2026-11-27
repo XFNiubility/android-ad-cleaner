@@ -1,4 +1,5 @@
-"""文档与单一来源一致：ADR 字段表（#467）、品牌连点表（#654）、官网共享样式（#653）、教程截图 alt（#655）、站点与侧栏图标同源（#669）、ADR 索引（#624）、静态检查目标（#624）、手机版措辞的宿主边界（#732）、adapt 的 -s 写法（#740）、Windows USB 提示三分支（#785）、贡献入口不复述规则（#851）、agent 手册的挂起顺序（#981）。"""
+"""文档与单一来源一致：ADR 字段表（#467）、品牌连点表（#654）、官网共享样式（#653）、教程截图 alt（#655）、站点与侧栏图标同源（#669）、ADR 索引（#624）、静态检查目标（#624）、手机版措辞的宿主边界（#732）、adapt 的 -s 写法（#740）、Windows USB 提示三分支（#785）、贡献入口不复述规则（#851）、agent 手册的挂起顺序（#981）、配置类四条规则与 pyproject / .coveragerc 对拍（#1300）。"""
+import configparser
 import re
 import sys
 import tomllib
@@ -7,22 +8,25 @@ from dataclasses import fields
 from pathlib import Path
 
 from gui import app, standalone
+from test_rules_registry import ANCHOR as RULE_ANCHOR  # 同一份锚点口径，别再抄一份
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tool"))
 import channel_policy as policy
-import gen_brand_taps as gen
-import gen_site_css as site_css
-import release_assets
-import release_meta
 import run
+from devtools import gen_adr_index as adr_index
+from devtools import gen_brand_taps as gen
+from devtools import gen_site_css as site_css
+from devtools import release_assets, release_meta
 
 ADR = ROOT / "docs/adr/0006-channel-classification.md"
+ADR_INDEX = ROOT / "docs/adr/README.md"
 CLAUDE = ROOT / "CLAUDE.md"
 CONTRIBUTING = ROOT / "CONTRIBUTING.md"
 REPEAT_WINDOW = 40
 ENTRY_DOCS = ("CLAUDE.md", "CODING_STANDARDS.md", "docs/agents/", "CONTEXT.md", "AGENTS.md")
 ADR_NAME = re.compile(r"^(\d{4})-[a-z0-9-]+\.md$")
+ADR_ROW = re.compile(r"^- \[(\d{4})\]\(([^)]+)\) — (.*)$")
 BRAND_TAP_TARGETS = {"html", "readme", "dev_doc"}
 TUTORIAL_PAGE = ROOT / "android-tutorial.html"
 TUTORIAL_README = ROOT / "docs/手机版教程/README.md"
@@ -50,22 +54,38 @@ class JudgementDocTests(unittest.TestCase):
 
 
 class AdrIndexTests(unittest.TestCase):
-    """`docs/adr/` 的每一份都被 CLAUDE.md 的 ADR 列表收录（#624）。"""
+    """`docs/adr/` 的每一份都被 `docs/adr/README.md` 的索引收录，索引里也没有别的编号（#1299，沿用 #624）。
 
-    def test_every_adr_is_listed_in_claude_md(self):
-        files = sorted(p.name for p in (ROOT / "docs/adr").glob("*.md"))
-        self.assertTrue(files, "docs/adr 里没有 ADR，守卫会空转")
-        matched = [(name, ADR_NAME.match(name)) for name in files]
-        bad = [name for name, m in matched if m is None]
-        self.assertEqual(bad, [], "ADR 文件名应是 NNNN-slug.md：" + "、".join(bad))
-        lines = [line for line in CLAUDE.read_text(encoding="utf-8").splitlines()
-                 if "模块边界的决定写进" in line]
-        self.assertEqual(len(lines), 1,
-                         "CLAUDE.md 里该有一行讲 ADR 列表（含「模块边界的决定写进」），读到 %d 行" % len(lines))
-        listed = set(re.findall(r"`(\d{4})`", lines[0]))
-        self.assertTrue(listed, "那一行里没读到 ADR 编号，守卫会空转")
-        missing = [name for name, m in matched if m.group(1) not in listed]
-        self.assertEqual(missing, [], "这些 ADR 没被 CLAUDE.md 的 ADR 列表收录：" + "、".join(missing))
+    索引从 CLAUDE.md 搬过来是为了让每个会话的启动上下文不再背一整份标题清单；搬过来之后
+    多一条反向判据：索引里出现的编号必须真有那一份文件，否则清单会单向腐烂。
+    """
+
+    def test_index_lists_every_adr_and_nothing_else(self):
+        names = sorted(p.name for p in (ROOT / "docs/adr").glob("*.md") if p.name != ADR_INDEX.name)
+        self.assertTrue(names, "docs/adr 里没有 ADR，守卫会空转")
+        bad = [name for name in names if ADR_NAME.match(name) is None]
+        self.assertEqual(bad, [], "ADR 文件名应是 NNNN-slug.md（不合名的会被索引跳过）：" + "、".join(bad))
+        numbers = [ADR_NAME.match(name).group(1) for name in names]
+        dup = sorted({number for number in numbers if numbers.count(number) > 1})
+        self.assertEqual(dup, [], "两份 ADR 用了同一个编号（并行会话抢号），重编号再跑生成器："
+                         + "、".join(dup))
+        rows = [ADR_ROW.match(line) for line in ADR_INDEX.read_text(encoding="utf-8").splitlines()]
+        listed = [(m.group(1), m.group(2), m.group(3)) for m in rows if m]
+        self.assertTrue(listed, "docs/adr/README.md 里没读到索引行，守卫会空转")
+        expected = [(e.number, e.filename, e.title) for e in adr_index.entries()]
+        missing = sorted(set(expected) - set(listed))
+        extra = sorted(set(listed) - set(expected))
+        self.assertEqual(missing, [], "这些 ADR 没被索引收录（或标题与一级标题不符，跑 "
+                         "`python devtools/gen_adr_index.py`）：" + "、".join(
+                             f"{number} {filename}" for number, filename, _ in missing))
+        self.assertEqual(extra, [], "索引里有不存在的条目（或标题已改，跑 "
+                         "`python devtools/gen_adr_index.py`）：" + "、".join(
+                             f"{number} {filename}" for number, filename, _ in extra))
+
+    def test_claude_md_points_at_the_index(self):
+        """索引搬出启动上下文之后，这一条指针是 agent 找到它的唯一入口。"""
+        self.assertIn("docs/adr/README.md", CLAUDE.read_text(encoding="utf-8"),
+                      "CLAUDE.md 要留一条指向 docs/adr/README.md 的指针")
 
 
 RUFF_CMD = re.compile(r"ruff[@\w.]* check (.+)")
@@ -101,8 +121,92 @@ class LintCommandTests(unittest.TestCase):
         self.assertEqual(len(ci), 1,
                          "CI 应当恰好一条 ruff 命令（平台无关，只在 lint job 跑），读到 %d 条" % len(ci))
         self.assertEqual(ci, [expected[0]])
-        select = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["ruff"]["lint"]["select"]
-        self.assertIn("B", select, "pyproject.toml 的 select 要含 B：删掉它 lint job 仍绿，bugbear 会静默失效")
+
+
+def chinese_number(value):
+    """1–99 的中文写法：「严格档只给十个纯逻辑模块」那句里的数字要与名单长度对拍。"""
+    digits = "零一二三四五六七八九"
+    if value < 10:
+        return digits[value]
+    tens, ones = divmod(value, 10)
+    return ("" if tens == 1 else digits[tens]) + "十" + (digits[ones] if ones else "")
+
+
+class ConfigRuleTests(unittest.TestCase):
+    """CLAUDE.md 里四条「配置即判据」的规则与真实配置文件对拍（#1300）。
+
+    这四条原先的 `check` 都指向 CI job，而 job 绿只说明命令跑过了：把 pyproject.toml 的
+    `select`、`files` 或 `.coveragerc` 的 `branch` 改坏，`lint` / `types` / `coverage`
+    三个 job 照样绿。四条都是守卫用例：旧树也绿，守的是不回退。"""
+
+    def setUp(self):
+        self.claude = CLAUDE.read_text(encoding="utf-8")
+        self.pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.mypy = self.pyproject["tool"]["mypy"]
+
+    def line(self, rule_id):
+        lines = [line for line in self.claude.splitlines()
+                 if (found := RULE_ANCHOR.search(line)) and found.group(1) == rule_id]
+        self.assertEqual(len(lines), 1, f"CLAUDE.md 里要有且只有一行挂 rule:{rule_id}")
+        return lines[0]
+
+    def test_dev_ruff_bugbear_rules(self):
+        select = self.pyproject["tool"]["ruff"]["lint"]["select"]
+        self.assertEqual(select, ["F", "E9", "B"],
+                         "pyproject.toml 的 select 是规则集的唯一定义处：删任一档，那一类错误静默失效")
+        self.assertIn("`B`", self.line("dev.ruff.bugbear-rules"),
+                      "CLAUDE.md 那一行仍要说明 B（bugbear）类已启用")
+
+    def test_dev_types_narrow_scope_in_config(self):
+        self.assertEqual(self.mypy["files"], ["tool"],
+                         "mypy 的扫描范围要留在 pyproject.toml 且只扫 tool/，命令里不带路径")
+        self.assertEqual(self.mypy["python_version"],
+                         (ROOT / ".python-version").read_text(encoding="utf-8").strip(),
+                         "python_version 要与 .python-version 同版，换一版结论不等价")
+        self.assertIs(self.mypy["check_untyped_defs"], True,
+                      "宽松档就是 check_untyped_defs，删掉它类型检查会大面积静默")
+        self.assertEqual(self.mypy["disable_error_code"], ["var-annotated"],
+                         "宽松档只关 var-annotated（空容器补注解），别的压制一律不做")
+        line = self.line("dev.types.narrow-scope-in-config")
+        self.assertIn("`[tool.mypy]`", line, "CLAUDE.md 那一行仍要说范围与宽松档参数在 pyproject.toml")
+        self.assertIn("`files` 是 `tool/`", line, "CLAUDE.md 那一行仍要写明扫描范围是 tool/")
+
+    def test_dev_types_strict_on_pure_modules(self):
+        line = self.line("dev.types.strict-on-pure-modules")
+        strict = [entry for entry in self.mypy["overrides"]
+                  if "disallow_untyped_defs" in entry]
+        self.assertEqual(len(strict), 1,
+                         "pyproject.toml 里应恰好有一组严格档 overrides（带 disallow_untyped_defs）")
+        entry = strict[0]
+        self.assertNotIn("strict", entry,
+                         "overrides 里写 strict = true 会被 mypy 当全局设置，只能逐项列 flag")
+        names = re.findall(r"`([a-z][a-z0-9_]*)`", line.partition("：")[2].split("，")[0])
+        self.assertTrue(names, "CLAUDE.md 那一行没读出严格档名单，守卫会空转")
+        self.assertIn(f"只给{chinese_number(len(names))}个", line,
+                      f"名单有 {len(names)} 个模块，正文的中文数字要对上")
+        self.assertEqual(sorted(names), sorted(entry["module"]),
+                         "严格档名单与 CLAUDE.md 不一致：增删模块要两处一起改")
+
+    def test_dev_coverage_two_platform_merge(self):
+        config = configparser.ConfigParser()
+        config.read(ROOT / ".coveragerc", encoding="utf-8")
+        run = config["run"]
+        self.assertEqual(run["branch"], "True", "branch = True 才能看见没走到的分支")
+        self.assertEqual(run["source"].split(),
+                         ["tool", "gui", "android/app/src/main/python/aac_android"],
+                         "source 只能是 tool、gui 与手机版替换层")
+        self.assertEqual(run["relative_files"], "True",
+                         "relative_files = True 是两份数据跨平台合并的前提")
+        omit = [item.strip() for item in run["omit"].splitlines() if item.strip()]
+        self.assertTrue(omit, "omit 没读到，守卫会空转")
+        missing = [item for item in omit if not (ROOT / item).is_file()]
+        self.assertEqual(missing, [], "omit 里的每一项都要真实存在：删文件时一并删这一行")
+        self.assertNotIn("fail_under", config["report"],
+                         "覆盖率不设阈值：加了 fail_under 会长期误伤只在 Windows 走到的分支")
+        line = self.line("dev.coverage.two-platform-merge")
+        self.assertIn("`branch=True`", line, "CLAUDE.md 那一行要与 .coveragerc 的 branch 一致")
+        self.assertIn("`source=tool,gui,android/app/src/main/python/aac_android`", line,
+                      "CLAUDE.md 那一行要与 .coveragerc 的 source 一致")
 
 
 class BrandTapsDocTests(unittest.TestCase):
@@ -121,7 +225,7 @@ class BrandTapsDocTests(unittest.TestCase):
             gen.check_markers(text, len(rendered[key]), path.name)
             self.assertEqual(gen.replace_regions(text, rendered[key]), text,
                              f"{path.name} 的品牌表与 docs/手机版教程/brand-taps.json 不一致："
-                             "只改 JSON 一处后跑 python tool/gen_brand_taps.py")
+                             "只改 JSON 一处后跑 python devtools/gen_brand_taps.py")
 
     def test_marker_count_mismatch_raises(self):
         text = gen.TARGETS["readme"].read_text(encoding="utf-8")
@@ -167,7 +271,7 @@ class SiteCssTests(unittest.TestCase):
                 text = path.read_text(encoding="utf-8")
                 site_css.check_markers(text, path.name)
                 self.assertEqual(site_css.replace_region(text, css), text,
-                                 f"{path.name} 的共享样式与 site.css 不一致：跑 python tool/gen_site_css.py")
+                                 f"{path.name} 的共享样式与 site.css 不一致：跑 python devtools/gen_site_css.py")
 
     def test_appearance_rules_live_only_in_the_shared_block(self):
         """旧树也绿，守的是共享规则不在页面里留副本：标记区外逐字相同的声明会盖掉 site.css 的改动。"""
@@ -331,10 +435,14 @@ class TutorialAltTests(unittest.TestCase):
 
 
 class HostWordingDocTests(unittest.TestCase):
-    """引擎照宿主取词之后，讲宿主边界的文档要跟着说，否则后来人按总览会把 `tool/host.py` 当成异物（#732）。"""
+    """引擎照宿主取词之后，讲宿主边界的文档要跟着说，否则后来人按总览会把 `tool/host.py` 当成异物（#732）。
+
+    `CLAUDE.md` 不在名单里：#1320 把它讲宿主取词的那一条搬进了 `docs/ARCHITECTURE.md` 的
+    「函数级细节」，它自己不再讲这件事，也就没有「跟着说」的义务。
+    """
 
     NAMING = ("docs/adr/0019-phone-second-execution-host.md", "docs/ARCHITECTURE.md", "CONTEXT.md",
-              "CLAUDE.md", "android/README.md")
+              "android/README.md")
 
     def test_docs_name_the_wording_seam(self):
         for name in self.NAMING:

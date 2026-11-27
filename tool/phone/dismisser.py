@@ -10,6 +10,7 @@ desc / id 认 ✕，其余按文字认拒绝类按钮；点完前台换成了别
 import re
 import time
 
+from geometry import DISMISS_ICON_MAX_H, DISMISS_ICON_MAX_W
 from row import bounds, is_switch, switches_in
 
 from phone.screen import PERMISSION_CONTROLLERS
@@ -47,9 +48,11 @@ class Dismisser:
         root = screen.tree()
         # Android 运行时权限页只点明确的拒绝按钮，不替用户授予权限或修改“不再询问”。
         if (any(n.get("package") in PERMISSION_CONTROLLERS for n in root.iter("node"))
-                and screen.focus().split("/", 1)[0] in PERMISSION_CONTROLLERS):
+                and screen.focus().split("/")[0] in PERMISSION_CONTROLLERS):
             for n in root.iter("node"):
-                if (n.get("package") in PERMISSION_CONTROLLERS and "Button" in n.get("class", "")
+                # 行尾的变异豁免是等价豁免：兜底串 "XXXX" 与空串都不含 "Button"，判定不变
+                klass = n.get("class", "")  # pragma: no mutate
+                if (n.get("package") in PERMISSION_CONTROLLERS and "Button" in klass
                         and n.get("text") in ("拒绝", "不允许", "Deny", "Don't allow") and screen.on_screen(n)):
                     l, t, r, b = bounds(n)
                     screen.click((l+r)//2, (t+b)//2); time.sleep(.4)
@@ -82,7 +85,8 @@ class Dismisser:
                     and not in_list(n) and not is_switch_row(n)):
                 l, t, r, b = bounds(n)
                 # 只点屏幕内的图标：屏幕外还留着上一层的节点，点它会抛「点击坐标在屏幕外」把整段打断
-                if 0 < r - l < screen.W * 0.3 and 0 < b - t < screen.H * 0.12 and screen.on_screen(n):
+                if (0 < r - l < screen.W * DISMISS_ICON_MAX_W
+                        and 0 < b - t < screen.H * DISMISS_ICON_MAX_H and screen.on_screen(n)):
                     if self.promoted_click((l + r) // 2, (t + b) // 2, key.strip()):
                         return None         # 没关掉弹窗，调用方按「这次什么也没关」处理
                     screen.say(f"  · 弹窗点了 ✕（{key.strip()[:40]}）")
@@ -116,19 +120,19 @@ class Dismisser:
         点前不在目标 App（抢焦点的广告浮层）或点后读不到前台时不算推广位，调用方照旧算关闭。
         返回真表示这次没关掉弹窗。"""
         screen, session = self.screen, self.session
-        before = screen.focus().split("/", 1)[0]
+        before = screen.focus().split("/")[0]
         if before and (before, key) in session.promoted:
             return True                     # 这个 App 的这一处点过并跳走了：再点还是跳
         screen.click(x, y); time.sleep(0.6)
-        after = screen.focus().split("/", 1)[0]
+        after = screen.focus().split("/")[0]
         if not (before and after and before == session.app and after != before):
             return False
         session.promoted.add((before, key))
         screen.back(); time.sleep(.4)
-        where = screen.focus().split("/", 1)[0]
+        where = screen.focus().split("/")[0]
         if where and where != before:        # 一次返回还没退回来，再退一次
             screen.back(); time.sleep(.4)
-            where = screen.focus().split("/", 1)[0]
+            where = screen.focus().split("/")[0]
         if where and where != before:
             # 退不回来就停：不能把用户留在别的 App 里，也不能在陌生页面上接着找入口
             raise RuntimeError(f"点 ✕ 后跳到了 {after}，返回两次仍停在 {where}，停止本段以免操作其他 App")

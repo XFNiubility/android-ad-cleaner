@@ -13,80 +13,34 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
 sys.path.insert(0, str(ROOT / "tool"))
 
 import entries  # noqa: E402
 import vocab  # noqa: E402
+import vocab_family  # noqa: E402
+from family import pure_data_violations  # noqa: E402
 
 RECIPES = str(ROOT / "recipes")
 CLUES = ROOT / "docs" / "清单" / "词条线索.md"
 
-# 解析不出的 only=，按脚本冻结。新脚本多了这种写法，先看能不能写成字面量或模块级常量，确实不能再改这里。
-UNRESOLVED_ONLY = {
-    'honor/CLE-AN00/CLE-AN00.toml': 1,
-    'honor/WKL-AN20/WKL-AN20.toml': 1,
-    'meizu/MEIZU 21 Pro/MEIZU 21 Pro.toml': 1,
-    'oppo/PHK110/PHK110-android15.toml': 1,
-    'oppo/PJA110/PJA110-android16.toml': 1,
-    'oppo/PJA110/PJA110.toml': 1,
-    'oppo/PKH110/PKH110.toml': 1,
-    'oppo/PKT110/PKT110.toml': 2,
-    'oppo/PKX110/PKX110.toml': 1,
-    'oppo/PLG110/PLG110.toml': 3,
-    'oppo/PLP120/PLP120.toml': 1,
-    'oppo/PLZ110/PLZ110.toml': 2,
-    'oppo/PMA110/PMA110.toml': 2,
-    'oppo/PMX110/PMX110.toml': 2,
-    'vivo/V2303A/V2303A.toml': 1,
-    'vivo/V2417A/V2417A.toml': 1,
-    'vivo/V2547DA/V2547DA-android17.toml': 4,
-    'xiaomi/23117RK66C/23117RK66C.toml': 1,
-    'xiaomi/24129PN74C/24129PN74C-os4.toml': 2,
-    'xiaomi/24129PN74C/24129PN74C.toml': 1,
-    'xiaomi/M154FF/M154FF.toml': 1,
-}
-# close_named() 第一个参数解析不出的，和上面分开冻结，免得一个口径盖住另一个。
-UNRESOLVED_CLOSE = {
-    'oppo/PJA110/PJA110-android16.toml': 1,
-    'oppo/PKT110/PKT110.toml': 2,
-    'oppo/PLZ110/PLZ110.toml': 1,
-    'oppo/PMX110/PMX110.toml': 1,
-    'xiaomi/23117RK66C/23117RK66C.toml': 1,
-}
-# 解析不出的 keep=，同样按脚本冻结：它只影响同页保留项，读不出时那页的约束就整段丢了。
-UNRESOLVED_KEEP = {
-    'oppo/PHK110/PHK110-android15.toml': 1,
-    'oppo/PKH110/PKH110.toml': 1,
-    'oppo/PKX110/PKX110.toml': 1,
-    'oppo/PLG110/PLG110.toml': 2,
-    'oppo/PLZ110/PLZ110.toml': 1,
-    'oppo/PMA110/PMA110.toml': 1,
-    'oppo/PMX110/PMX110.toml': 1,
-    'vivo/V2417A/V2417A.toml': 1,
-}
-# 模块级字典里的说明文字，按脚本冻结。
-DICT_NOTES = {
-    "honor/WKL-AN20/WKL-AN20.toml": 37,
-}
-# 一条词条都读不出来的脚本（判据就是零词条）：开关点名散在自建函数里（vivo-V2547A 的 off()、
-# oneplus-PHK110 的 off_exact()、samsung-SM-N9760 的 protect()），或者名单运行时才算。
-SILENT = (
-    'oppo/PHK110/PHK110-android15.toml',
-    'oppo/PHK110/PHK110.toml',
-    'samsung/SM-N9760/SM-N9760.toml',
-    'vivo/V2547A/V2547A.toml',
-)
-# 页面标签归不到分组的调用。多出来的先看能不能加进 vocab.PAGES。
-UNCLASSIFIED = {
-    ('honor', '<title>'): 1,
-    ('meizu', '<page>'): 3,
-    ('oppo', '<page>'): 27,
-    ('oppo', '<title>'): 2,
-    ('oppo', '个性化管理'): 3,
-    ('oppo', '隐私'): 4,
-    ('vivo', '<page>'): 1,
-    ('xiaomi', '<page>'): 6,
-}
+
+def frozen_counts(kind):
+    """某类行（`kind`）重建的 {脚本: 条数}；冻结数据是 `vocab_family.CASES`，一行一条。"""
+    return {case["script"]: case["count"]
+            for case in vocab_family.CASES if case["kind"] == kind}
+
+
+def unclassified_counts():
+    """`unclassified` 行重建的 {(家族, 页面标签): 条数}。"""
+    return {(case["family"], case["text"]): case["count"]
+            for case in vocab_family.CASES if case["kind"] == "unclassified"}
+
+
+def silent_scripts():
+    """`silent` 行重建的脚本元组，按路径排序（`vocab.scan` 的 `silent` 也是这个顺序）。"""
+    return tuple(sorted(case["script"] for case in vocab_family.CASES
+                        if case["kind"] == "silent"))
 
 
 def recipes(**files):
@@ -150,20 +104,24 @@ class RealRecipesTest(unittest.TestCase):
             self.assertIn((model, "小游戏二楼和专区"), found)
 
     def test_unresolved_only_is_frozen_per_script(self):
-        self.assertEqual(dict(Counter(c.script for c in self.scan.unresolved_only)), UNRESOLVED_ONLY)
+        self.assertEqual(dict(Counter(c.script for c in self.scan.unresolved_only)),
+                         frozen_counts("unresolved-only"))
 
     def test_unresolved_close_named_is_frozen_per_script(self):
-        self.assertEqual(dict(Counter(c.script for c in self.scan.unresolved_close)), UNRESOLVED_CLOSE)
+        self.assertEqual(dict(Counter(c.script for c in self.scan.unresolved_close)),
+                         frozen_counts("unresolved-close"))
 
     def test_unresolved_keep_is_frozen_per_script(self):
         """守卫用例，旧树也绿：守的是各处 keep= 不回退，不被静默读成别的词、也不被悄悄丢掉。"""
-        self.assertEqual(dict(Counter(c.script for c in self.scan.unresolved_keep)), UNRESOLVED_KEEP)
+        self.assertEqual(dict(Counter(c.script for c in self.scan.unresolved_keep)),
+                         frozen_counts("unresolved-keep"))
         doc = vocab.render(RECIPES)
         for call in self.scan.unresolved_keep:
             self.assertIn(f"`{call.script}:{call.line}` keep= {call.text}", doc)
 
     def test_dict_notes_are_frozen_per_script(self):
-        self.assertEqual(dict(Counter(n.script for n in self.scan.notes)), DICT_NOTES)
+        self.assertEqual(dict(Counter(n.script for n in self.scan.notes)),
+                         frozen_counts("dict-notes"))
 
     def test_unresolved_only_is_listed_by_name_in_the_doc(self):
         doc = vocab.render(RECIPES)
@@ -171,7 +129,8 @@ class RealRecipesTest(unittest.TestCase):
             self.assertIn(f"`{call.script}:{call.line}` {call.text}", doc)
 
     def test_unclassified_labels_are_frozen_and_listed(self):
-        self.assertEqual(dict(Counter((c.family, c.text) for c in self.scan.unclassified)), UNCLASSIFIED)
+        self.assertEqual(dict(Counter((c.family, c.text) for c in self.scan.unclassified)),
+                         unclassified_counts())
         doc = vocab.render(RECIPES)
         for call in self.scan.unclassified:
             self.assertIn(f"`{call.script}:{call.line}`", doc)
@@ -226,11 +185,19 @@ class RealRecipesTest(unittest.TestCase):
                          [("广告", vocab.OFF), ("减少动画", vocab.NOOP)])
         self.assertIn("| 减少动画 | 小米 | 应用商店 | 商店·设置 | 不碰 |", vocab.render(tmp.name))
 
+    def test_default_recipes_dir_is_the_repository_recipes(self):
+        """CLI 缺省扫的那份目录：与本模块同级往上两级的 `recipes/`。"""
+        path = Path(vocab._recipes_dir())
+        self.assertTrue(path.is_absolute(), path)
+        self.assertEqual(path.name, "recipes")
+        self.assertTrue((path / "xiaomi").is_dir())
+
     def test_scripts_without_any_word_are_named(self):
         """整份脚本一条词条都读不出来时，文档必须点名，不能让人以为这台机没有词。"""
-        self.assertEqual(tuple(self.scan.silent), SILENT)
+        silent = silent_scripts()
+        self.assertEqual(tuple(self.scan.silent), silent)
         section = vocab.render(RECIPES).split("## 读不到的脚本", 1)[1].split("\n## ", 1)[0]
-        for script in SILENT:
+        for script in silent:
             self.assertIn(f"`{script}`", section)
 
 
@@ -375,7 +342,7 @@ class ParseTest(unittest.TestCase):
             p.off(only=HOT, page="搜索·首页")
         ''')
         self.assertEqual(found.words[0].line, 3)
-        self.assertEqual(found.words[0].source, "xiaomi/A1:3")
+        self.assertEqual(found.words[0].source, "xiaomi/A1/recipe.py:3")
 
     def test_loop_variables_and_computed_lists_are_unresolved(self):
         found = self.scan('''
@@ -446,6 +413,39 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(found.words[0].page, "<page>")
         self.assertEqual(vocab.reverse_rows(found.words), [])
 
+    def test_group_prefix_is_the_segment_before_the_first_dot(self):
+        """页面标签的 `·` 前面那段是分组前缀，取第一段；从右边切会把二级页名算进前缀。"""
+        self.assertEqual(vocab.group_of("xiaomi", "商店·设置·二级"), "应用商店")
+
+    def test_off_and_close_named_on_one_line_keep_off_first(self):
+        """同一行先 `p.off()` 再 `close_named()`（沿用旧口径）：排序键反过来会把两档的词倒过来。"""
+        found = self.scan('close_named(["甲"], "音乐·页"); p.off(only=["乙"], page="音乐·页")')
+        self.assertEqual([w.text for w in found.words], ["乙", "甲"])
+
+    def test_close_named_with_only_keyword_arguments_has_no_list(self):
+        """`close_named` 的名单只按关键字给时位置实参为空：按位置硬取会 IndexError。"""
+        found = self.scan('close_named(names=names, title="音乐·页")')
+        self.assertEqual(found.words, [])
+        self.assertEqual([c.text for c in found.unresolved_close], ["names"])
+
+    def test_unresolved_keep_records_the_family(self):
+        """读不出的 keep= 也要记家族与出处，只留文本会让查漏分不清是哪一家。"""
+        found = self.scan('p.off(only=["广告"], keep=names, page="商店·页")')
+        self.assertEqual([(c.family, c.script, c.line, c.text) for c in found.unresolved_keep],
+                         [("xiaomi", "xiaomi/A1/recipe.py", 1, "names")])
+
+    def test_missing_page_is_named_in_the_unclassified_list(self):
+        """没写页面的点名列在「未归类」，文本写「（没写页面）」。"""
+        found = self.scan('p.off(only=["词"])')
+        self.assertEqual([c.text for c in found.unclassified], ["（没写页面）"])
+
+    def test_scan_ignores_directories_that_are_not_families(self):
+        """认不出品牌的目录不进库（沿用 scan 的家族过滤）：扫进来会在 FAMILY 查表时 KeyError。"""
+        tmp = recipes(**{"honor-A1": 'p.off(only=["甲"], page="音乐·页")',
+                         "unknownbrand-X": 'p.off(only=["乙"], page="商店·页")'})
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual({w.script for w in vocab.scan(tmp.name).words}, {"honor/A1/recipe.py"})
+
 
 class InjectedStepTest(unittest.TestCase):
     """段体搬进注入面之后，词条仍归调用它的每一个机型，出处写调用点（#1209）。"""
@@ -472,9 +472,9 @@ def downloads(p, g):
     return _
 ''')
         self.assertEqual([(w.text, w.kind, w.source, w.injected) for w in found.words],
-                         [("广告推荐", vocab.OFF, "xiaomi/A1:3", True),
-                          ("开屏广告", vocab.OFF, "xiaomi/A1:3", True),
-                          ("仅 Wi-Fi 下载", vocab.KEEP, "xiaomi/A1:3", True)])
+                         [("广告推荐", vocab.OFF, "xiaomi/A1/recipe.py:3", True),
+                          ("开屏广告", vocab.OFF, "xiaomi/A1/recipe.py:3", True),
+                          ("仅 Wi-Fi 下载", vocab.KEEP, "xiaomi/A1/recipe.py:3", True)])
         self.assertEqual({(w.group, w.page) for w in found.words}, {("下载管理", "下载管理·设置")})
 
     def test_a_module_constant_reaches_the_implementation(self):
@@ -497,7 +497,7 @@ def downloads(p, g):
     return _
 ''')
         self.assertEqual([(w.text, w.source) for w in found.words],
-                         [("热点资讯", "xiaomi/A1:5"), ("热搜榜", "xiaomi/A1:5")])
+                         [("热点资讯", "xiaomi/A1/recipe.py:5"), ("热搜榜", "xiaomi/A1/recipe.py:5")])
 
     def test_unresolved_and_page_wide_are_charged_to_the_caller(self):
         found = self.scan('''\
@@ -530,7 +530,7 @@ def downloads(p, g):
         self.addCleanup(tmp.cleanup)
         found = vocab.scan(tmp.name, injected={"downloads": impl})
         self.assertEqual({(w.model, w.source) for w in found.words},
-                         {("A1", "xiaomi/A1:3"), ("B2", "xiaomi/B2:3")})
+                         {("A1", "xiaomi/A1/recipe.py:3"), ("B2", "xiaomi/B2/recipe.py:3")})
 
     def test_the_surfaces_only_add_words_at_their_call_sites(self):
         """两张注入面只添「词住在实现里」的那一份，脚本自己那份一个字不变（沿用 #1210；#1253 起两张表）。
@@ -588,7 +588,54 @@ def downloads(p, g):
     return _
 ''')
         self.assertEqual([(w.text, w.source, w.injected) for w in found.words],
-                         [("广告推荐", "xiaomi/A1:4", True)])
+                         [("广告推荐", "xiaomi/A1/recipe.py:4", True)])
+
+
+class ImplementationChainTest(unittest.TestCase):
+    """实现里再调实现（#1352）：两层链路与「一份实现经两条链」的记账口径。"""
+
+    def test_a_two_level_chain_charges_the_inner_implementation(self):
+        """#1352 旧树也绿，守的是不回退：脚本 → close_group → close_named，第二层实现里的点名
+        读不出，仍记在这份脚本头上；下扫断在哪一层，台账就在那里少一条。"""
+        tmp = recipes(**{"oppo-T1": '''\
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from recipe_lib.oppo import close_group
+
+
+def _(p, rt):
+    close_group(p, rt, ["应用建议小卡"], "应用建议", "下拉搜索·首页卡片管理")
+'''})
+        self.addCleanup(tmp.cleanup)
+        found = vocab.scan(tmp.name)
+        self.assertEqual([(c.script, c.text) for c in found.unresolved_only],
+                         [("oppo/T1/recipe.py", "names")])
+
+    def test_one_implementation_on_two_chains_is_charged_once_per_chain(self):
+        """#1352 a 与 b 各调一次 c，两处调用行不同：台账按「脚本 + 行 + 文本」各记一条。
+        改成「每份脚本里每份实现只扫一次」会只剩一条，把一条链的出处吞掉。"""
+        tmp = recipes(**{"xiaomi-A1": '''\
+@step("下载管理")
+def _():
+    a()
+    b()
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from recipe_steps import a, b
+'''})
+        self.addCleanup(tmp.cleanup)
+        found = vocab.scan(tmp.name, injected={
+            "a": "from recipe_steps import c\n\ndef a(p, g):\n    c(p, g)\n",
+            "b": "from recipe_steps import c\n\ndef b(p, g):\n    x = 1\n    c(p, g)\n",
+            "c": ('def c(p, g):\n    def _():\n'
+                  '        p.off(only=list(targets), page="下载管理·设置")\n    return _\n'),
+        })
+        self.assertEqual([(c.script, c.line, c.text) for c in found.unresolved_only],
+                         [("xiaomi/A1/recipe.py", 4, "list(targets)"),
+                          ("xiaomi/A1/recipe.py", 5, "list(targets)")])
 
 
 class RenderTest(unittest.TestCase):
@@ -605,7 +652,7 @@ class RenderTest(unittest.TestCase):
         doc = self.render(**{"xiaomi-A1": 'p.off(only=["营销"], keep=["推送消息"], page="商店·通知设置")'})
         section = self.group(doc, "应用商店")
         self.assertIn("**同页保留项**", section)
-        self.assertIn("- 商店·通知设置 · 推送消息：`xiaomi/A1:1`", section)
+        self.assertIn("- 商店·通知设置 · 推送消息：`xiaomi/A1/recipe.py:1`", section)
 
     def test_same_word_on_two_pages_gets_two_reverse_rows(self):
         doc = self.render(**{"xiaomi-A1": 'p.off(only=["广告"], page="商店·甲")\np.off(keep=["广告"], only=["x"], page="商店·乙")'})
@@ -618,20 +665,20 @@ class RenderTest(unittest.TestCase):
                              "xiaomi-B2": 'p.off(only=["WiFi连接"], page="商店·甲")'})
         line = next(l for l in self.group(doc, "应用商店").splitlines() if "WiFi" in l)
         self.assertIn("WiFi 连接 / WiFi连接", line)
-        self.assertIn("xiaomi/A1:1", line)
-        self.assertIn("xiaomi/B2:1", line)
+        self.assertIn("xiaomi/A1/recipe.py:1", line)
+        self.assertIn("xiaomi/B2/recipe.py:1", line)
 
     def test_empty_group_still_has_a_section(self):
         doc = self.render(**{"xiaomi-A1": 'p.off(only=["广告"], page="商店·甲")'})
         self.assertIn("暂无词条", self.group(doc, "负一屏"))
 
-    def test_non_default_file_is_named_in_the_source(self):
+    def test_variant_script_is_scanned_and_named_in_full(self):
         tmp = recipes(**{"vivo-V1": 'p.off(only=["广告"], page="商店·甲")'})
         self.addCleanup(tmp.cleanup)
         (Path(tmp.name, "vivo", "V1", "recipe_android17.py")).write_text('p.off(only=["推荐"], page="商店·甲")', encoding="utf-8")
         doc = vocab.render(tmp.name)
+        self.assertIn("`vivo/V1/recipe.py:1`", doc)
         self.assertIn("`vivo/V1/recipe_android17.py:1`", doc)
-        self.assertIn("`vivo/V1:1`", doc)
 
     def test_html_like_labels_are_in_code_so_markdown_keeps_them(self):
         doc = self.render(**{"xiaomi-A1": 'p.off(only=names, page=title)'})
@@ -653,6 +700,15 @@ class SpeedupTest(unittest.TestCase):
 
     def test_direct_nobody_used_is_not_a_hint(self):
         self.assertTrue(all(d.activity == ".ad.AdServiceSettings" for _f, _g, _m, d in entries.speedups(self.tmp.name)))
+
+    def test_a_file_that_is_not_a_recipe_or_catalog_is_not_a_model(self):
+        """`recipeX.txt` 既不是 `recipe*.py` 也不是 `*.toml`：当成型号会让提速提示凭空多一台。"""
+        model_dir = Path(self.tmp.name, "xiaomi", "X9")
+        model_dir.mkdir()
+        (model_dir / "recipeX.txt").write_text("", encoding="utf-8")
+        found = [(f, g, m) for f, g, m, d in entries.speedups(self.tmp.name)
+                 if d.activity == ".ad.AdServiceSettings"]
+        self.assertEqual(found, [("xiaomi", "系统广告", ["B2"])])
 
     def test_doc_says_it_is_not_a_defect(self):
         doc = entries.markdown(self.tmp.name)
@@ -715,18 +771,19 @@ class GapsTest(unittest.TestCase):
         })
         self.assertIn("## 音乐", text)
         self.assertIn("乙", text)
-        self.assertIn("honor/B2:1", text)
-        self.assertIn("B2", text)
-        self.assertIn("音乐·广告推荐", text)
+        self.assertIn("`honor/B2/recipe.py:1`（B2 · 音乐·广告推荐）", text)
         self.assertNotIn("甲", text)
+        self.assertNotIn("XXXX", text)
 
     def test_spacing_variants_are_not_a_gap(self):
         text = self.gaps(**{
             "honor-A1": 'p.off(only=["WiFi 连接"], page="音乐·页")',
             "honor-B2": 'p.off(only=["WiFi连接"], page="音乐·页")',
         })
-        self.assertIn("没有差异", text)
+        self.assertIn("没有差异：同家族别的机型关过的词条，这份脚本都写了。", text.splitlines())
         self.assertNotIn("WiFi", text)
+        self.assertNotIn("XXXX", text)
+        self.assertEqual(text.splitlines()[0], "# 查漏：honor/A1")
 
     def test_only_words_meant_to_be_closed_are_compared(self):
         """同页保留项与「要开」的保护类开关不算漏：它们不在这台机上独立成立。"""
@@ -751,7 +808,7 @@ class GapsTest(unittest.TestCase):
                          "honor-B2": 'p.off(only=["甲", "乙"], page="音乐·页")'})
         self.addCleanup(tmp.cleanup)
         exact = vocab.gaps(tmp.name, "honor/A1" )
-        for variant in ("honor/A1/", "HONOR/A1"):
+        for variant in ("honor/A1/", "HONOR/A1", "./honor/A1"):
             self.assertEqual(vocab.gaps(tmp.name, variant), exact, variant)
 
     def test_script_with_no_readable_words_is_flagged(self):
@@ -762,17 +819,29 @@ class GapsTest(unittest.TestCase):
     def test_unresolvable_peer_calls_are_named_not_silently_ignored(self):
         text = self.gaps(**{"honor-A1": 'p.off(only=["甲"], page="音乐·页")',
                             "honor-B2": 'p.off(only=names, page="音乐·页")'})
-        self.assertIn("没参与比对", text)
-        self.assertIn("`honor/B2/recipe.py:1`", text)
+        self.assertTrue(text.startswith("# 查漏：honor/A1"), text)
+        self.assertIn("同族另有 1 处点名是变量或运行时才算，读不出词、没参与比对："
+                      "`honor/B2/recipe.py:1`", text)
+        self.assertNotIn("XXXX", text)
+
+    def test_several_peer_calls_are_joined_in_one_line(self):
+        """同族多处未解析用「、」连成一行；分隔符被改写会把出处挤成一串。"""
+        text = self.gaps(**{"honor-A1": 'p.off(only=["甲"], page="音乐·页")',
+                            "honor-B2": 'p.off(only=names, page="音乐·页")',
+                            "honor-C3": 'p.off(only=names, page="音乐·页")'})
+        self.assertIn("同族另有 2 处点名是变量或运行时才算，读不出词、没参与比对："
+                      "`honor/B2/recipe.py:1`、`honor/C3/recipe.py:1`", text)
 
     def test_unknown_folder_and_brand_are_distinct_errors(self):
         tmp = recipes(**{"honor-A1": 'p.off(only=["甲"], page="音乐·页")',
                          "unknownbrand-A1": 'p.off(only=["甲"], page="音乐·页")'})
         self.addCleanup(tmp.cleanup)
-        with self.assertRaises(FileNotFoundError):
+        with self.assertRaises(FileNotFoundError) as missing:
             vocab.gaps(tmp.name, "honor/NOPE" )
-        with self.assertRaises(ValueError):
+        self.assertIn("honor/NOPE", str(missing.exception))
+        with self.assertRaises(ValueError) as unknown:
             vocab.gaps(tmp.name, "unknownbrand/A1")
+        self.assertIn("认不出 unknownbrand/A1 的家族", str(unknown.exception))
 
     def test_group_order_follows_the_entry_sheet_and_uncategorized_goes_last(self):
         text = self.gaps(**{
@@ -780,6 +849,50 @@ class GapsTest(unittest.TestCase):
             "honor-B2": 'p.off(only=["乙"], page="音乐·页")\np.off(only=["丙"], page="没见过·页")',
         })
         self.assertLess(text.index("## 音乐"), text.index("## 未归类"))
+
+    def test_the_report_header_is_fixed(self):
+        """表头三行是给人看的固定文案：空行、句子与大家族写法都不许被改写。"""
+        text = self.gaps(**{"honor-A1": 'p.off(only=["甲"], page="音乐·页")'})
+        self.assertEqual(text.splitlines()[:4], [
+            "# 查漏：honor/A1",
+            "",
+            "同家族（荣耀）别的机型关过、这份脚本没写的词条。这是写脚本之后的自查清单，不是缺陷报告："
+            "同族的词在这台机上可能换了叫法、对应 App 没装，或者有意不关。",
+            "",
+        ])
+
+    def test_the_silent_script_warning_keeps_the_report_header(self):
+        text = self.gaps(**{"honor-A1": 'p.off(only=names, page="音乐·页")',
+                            "honor-B2": 'p.off(only=["乙"], page="音乐·页")'})
+        self.assertTrue(text.startswith("# 查漏：honor/A1"), text)
+        self.assertIn("⚠ 这份脚本一条词条都没读出来（见词库的「读不到的脚本」），下面的清单不能当查漏结果用。",
+                      text.splitlines())
+        self.assertNotIn("XXXX", text)
+
+    def test_this_scripts_own_unresolved_calls_are_not_peers(self):
+        """同族对比只看别的机型：这份脚本自己的未解析调用来当「同族另有」会自相矛盾。"""
+        text = self.gaps(**{"honor-A1": 'p.off(only=names, page="音乐·页")',
+                            "honor-B2": 'p.off(only=["乙"], page="音乐·页")'})
+        self.assertNotIn("没参与比对", text)
+
+    def test_unresolved_calls_of_other_families_are_not_peers(self):
+        text = self.gaps(**{"honor-A1": 'p.off(only=["甲"], page="音乐·页")',
+                            "xiaomi-M1": 'p.off(only=names, page="商店·页")'})
+        self.assertNotIn("没参与比对", text)
+
+    def test_missing_list_rows_keep_their_source_line(self):
+        """每条漏项写清出处与页面；同词的几台机用「、」连起来，没写页面的记「没写页面」。"""
+        text = self.gaps(**{
+            "honor-A1": 'p.off(only=["甲"], page="音乐·页")',
+            "honor-B2": 'p.off(only=["乙"], page="音乐·页")',
+            "honor-C3": 'p.off(only=["乙"], page="音乐·页")',
+            "honor-D4": 'p.off(only=["丁"])',
+        })
+        self.assertIn("- 乙：`honor/B2/recipe.py:1`（B2 · 音乐·页）、"
+                      "`honor/C3/recipe.py:1`（C3 · 音乐·页）", text)
+        self.assertIn("- 丁：`honor/D4/recipe.py:1`（D4 · 没写页面）", text)
+        self.assertNotIn("XXXX", text)
+        self.assertEqual(text.splitlines()[0], "# 查漏：honor/A1")
 
 
 class GapsCommandLineTest(unittest.TestCase):
@@ -798,6 +911,25 @@ class GapsCommandLineTest(unittest.TestCase):
         done = self.run_cli("gaps")
         self.assertEqual(done.returncode, 1)
         self.assertIn("用法", done.stderr)
+
+
+class VocabFamilyTests(unittest.TestCase):
+    """vocab 族的容器守卫（#1400）：id 集合与句柄对得上、行是纯数据字面量，且族无产出。"""
+
+    def test_family_is_green_against_its_snapshot(self):
+        self.assertEqual(vocab_family.FAMILY.violations(), [])
+
+    def test_case_rows_are_plain_literals(self):
+        self.assertEqual(pure_data_violations(vocab_family), [])
+
+    def test_every_id_is_the_canonical_spelling(self):
+        """`id` 是手写的，重复了 `kind` 与脚本 / 标签字段：改字段不改 id 今天没有守卫。"""
+        for case in vocab_family.CASES:
+            if "script" in case:
+                want = f"{case['kind']}/{case['script']}"
+            else:
+                want = f"{case['kind']}/{case['family']}/{case['text']}"
+            self.assertEqual(case["id"], want, case["id"])
 
 
 if __name__ == "__main__":

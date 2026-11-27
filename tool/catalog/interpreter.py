@@ -7,21 +7,24 @@
 `p.entry()` / `p.start()`（内部都是 `wait.until`），入口回落走 `entries.reach`（经库保留）。解释器
 只把「该调哪个 p 方法、带哪些实参」按数据的书写顺序发出去，不碰这些算法本身。
 
-库调用按名字解析：`lib` / `require_lib` / `if_lib` / `return_lib` 查本模块的 `LIBRARY`（三个库的
-`__all__`），查不到再查本机例外命名空间；实现是普通函数，收 `(p, rt, …)`，调用序列与旧脚本逐条相同。
+库调用按名字解析：`lib` / `require_lib` / `if_lib` / `return_lib` 查本模块的 `LIBRARY`
+（`recipe_lib.LIBRARY`：家族 `__all__` 的名字），查不到再查本机例外命名空间；实现是普通函数，
+收 `(p, rt, …)`，调用序列与旧脚本逐条相同。
 """
+import os as _os, sys as _sys
 from collections.abc import Callable, Mapping
 from typing import Any
 
-import recipe_nav
-import recipe_strategies
-import recipe_steps
+# `recipe_lib` 与 `tool/` 平级，宿主只把 `tool/` 放进 `sys.path`（ADR-0040）。
+_root = _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+if _root not in _sys.path:
+    _sys.path.insert(0, _root)
+import recipe_lib
+from .launch import launch_command, launches_by_command
 
-# 数据可调用的实现：三个库的 `__all__`。`lib` / `require_lib` / `if_lib` / `return_lib` 按名字查这张表。
-LIBRARY: dict[str, Callable[..., Any]] = {}
-for _module in (recipe_nav, recipe_strategies, recipe_steps):
-    for _name in _module.__all__:
-        LIBRARY[_name] = getattr(_module, _name)
+# 数据可调用的实现：owner 表的拷贝，不是共享引用——`tests/fixtures.py` 的打桩助手与
+# `tests/test_catalog.py` 会就地改这张表再 `addCleanup` 还原，共享引用会让漏还原的用例污染 owner。
+LIBRARY: dict[str, Callable[..., Any]] = dict(recipe_lib.LIBRARY)
 
 
 def _resolve(name: str, g: dict[str, Any]) -> Callable[..., Any]:
@@ -58,9 +61,11 @@ def segment_action(segment: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> Call
 
         return run_code
 
-    ops = segment.get("ops", [])
+    ops = segment.get("ops", [])  # pragma: no mutate 不可达：校验器保证非 code 段一定有 ops
 
     def run_ops() -> Any:
+        # 本段变量（`let` 绑定）：每跑一次换一张新表，段与段、轮与轮之间互不可见（#1373）。
+        rt.bindings = {}
         try:
             _run(ops, p, rt, g)
         except _Abort as stop:
@@ -82,19 +87,52 @@ def _run_op(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
 
 
 def _arg(value: Any, p: Any, rt: Any, g: dict[str, Any]) -> Any:
-    """实参里的动态取值：`{expr = "focus"}` → `p.focus()`，`{expr = "tree"}` → `p.tree()`。
+    """实参里的动态取值：`{expr = "focus"}` → `p.focus()`，`{expr = "tree"}` → `p.tree()`，
+    `{expr = "var", name = "…"}` → 本段 `let` 绑定的值（#1373）；`{ops = [...]}` → 一条回调（#1371）。
 
     段体常把当前前台 / 页面树当实参传给库助手（`close_named(..., p.focus())`）。这些读也是一次
-    `p.*` 调用、进调用序列，所以必须照原样求值、不能换成字面量，否则对拍就少了那一条。除表形态外
-    一律按字面量传（字符串 / 数字 / 列表）。"""
+    `p.*` 调用、进调用序列，所以必须照原样求值、不能换成字面量，否则对拍就少了那一条。绑定的名字
+    只在段内、只在绑定它的那条 op 之后可见，装载器按这两个条件核对（`loader._check_bindings`）。
+    `{ops = [...]}` 包成闭包传下去：库在两步之间要重进一次页才好回读（`close_named(...,
+    reopen=…)`），什么时候调由库实现决定，解释器只负责把它翻成一次 `_run`。
+    除表形态外一律按字面量传（字符串 / 数字 / 列表）。"""
     if isinstance(value, Mapping) and "expr" in value:
         name = value["expr"]
         if name == "focus":
             return p.focus()
         if name == "tree":
             return p.tree()
+        if name == "var":
+            return rt.bindings[value["name"]]
         raise KeyError(f"未知的实参表达式 expr={name!r}")
+    if isinstance(value, Mapping) and "ops" in value:
+        block = value["ops"]
+        return lambda: _run(block, p, rt, g)
     return value
+
+
+def _let(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
+    """`let`：调一次库助手，把返回值绑成段内名字，后面的 op 用 `{expr = "var"}` 取它当实参（#1373）。"""
+    rt.bindings[op["name"]] = _resolve(op["lib"], g)(
+        p, rt, *[_arg(a, p, rt, g) for a in op.get("args", [])],
+        **{k: _arg(v, p, rt, g) for k, v in op.get("kwargs", {}).items()})
+
+
+def _if_var(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
+    """`if_var`：按绑定的名字分岔（#1373）。
+
+    缺省按真假值（与 `if_lib` 同档）；`not_none = true` 时 `ops` 走「不是 None」那一支——旧脚本
+    `if switches is not None:` 与 `if not direct:` 是两条不同的判据，`if_lib` 的假值分岔分不开
+    「库返回了空值」与「库返回了 None」。"""
+    value = rt.bindings[op["name"]]
+    hit = value is not None if op.get("not_none") else bool(value)
+    _run(op.get("ops", []) if hit else op.get("else_ops", []), p, rt, g)
+
+
+def _require_switches(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
+    """把段内读到的开关表交给 `Runtime.require_switches()` 点名核对（#1373）：缺一项整段不动。"""
+    # `before` 只收 `{expr = "var"}`（schema 校验），`_arg` 摊开就是这一行。
+    rt.require_switches(rt.bindings[op["before"]["name"]], list(op["names"]), op["title"])
 
 
 def _lib(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
@@ -109,9 +147,9 @@ def _require_lib(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
     `evidence=true` 把当次页面现场接在文案后面（`…；停在 …`）。"""
     result = _resolve(op["name"], g)(p, rt, *[_arg(a, p, rt, g) for a in op.get("args", [])],
                            **{k: _arg(v, p, rt, g) for k, v in op.get("kwargs", {}).items()})
-    where = _focus_note(op, p, rt, g)
+    where = _focus_note(op, p)
     if not result:
-        message = _miss_message(op, p, g, where)
+        message = _miss_message(op, p, where)
         if op.get("fail"):
             raise RuntimeError(message)
         print(message, flush=True)
@@ -151,6 +189,9 @@ def _close_all(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
 
 
 def _start(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
+    if launches_by_command(op):
+        p.shell(launch_command(op))
+        return
     args = [op["pkg"]]
     kwargs: dict[str, Any] = {}
     if "activity" in op:
@@ -168,8 +209,8 @@ def _start_or_skip(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
 
 
 def _skip_unless_installed(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
-    """`if marker not in p.d.shell(command).output: print(text); return`：本机没装这个包就整段收尾（完成）。"""
-    output = p.d.shell(op["command"]).output
+    """`if marker not in p.shell(command): print(text); return`：本机没装这个包就整段收尾（完成）。"""
+    output = p.shell(op["command"])
     if op["contains"] not in output:
         print(op["text"], flush=True)
         raise _Abort
@@ -210,16 +251,16 @@ def _gated(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
 
 def _scoped(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
     """作用域内设一个页面属性、退出恢复（对应段体里的 try/finally，例如锁屏页的 `systemui_text`）。"""
-    page = p
+    scope = p.screen                       # 属性归观测基座：设与恢复都打在同一个对象上
     saved = {}
     if "systemui_text" in op:
-        saved["systemui_text"] = page.systemui_text
-        page.systemui_text = op["systemui_text"]
+        saved["systemui_text"] = scope.systemui_text
+        scope.systemui_text = op["systemui_text"]
     try:
         _run(op.get("ops", []), p, rt, g)
     finally:
         for name, value in saved.items():
-            setattr(page, name, value)
+            setattr(scope, name, value)
 
 
 def _back(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
@@ -230,7 +271,11 @@ def _back(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
 
 
 def _top(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
-    p.top(op.get("n"))
+    """不写 `n` 就调不带实参的 `p.top()`：调用序列与段体逐条对齐（同 `_back`）。"""
+    if "n" in op:
+        p.top(op["n"])
+    else:
+        p.top()
 
 
 def _code(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
@@ -239,7 +284,7 @@ def _code(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
 
 def _page(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
     """`page(title, …)` 落点三段判据：实参照 `lib` 的样子原样下发，位置/关键字逐条保真（#1265）。"""
-    rt.page(*[_arg(a, p, rt, g) for a in op.get("args", [])],
+    rt.page(*[_arg(a, p, rt, g) for a in op["args"]],
               **{k: _arg(v, p, rt, g) for k, v in op.get("kwargs", {}).items()})
 
 
@@ -255,11 +300,13 @@ def _fail(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
     要进台账（重试按失败段定位），用这条。`evidence=true` 接上页面现场，与
     `raise RuntimeError("…；" + p.page_evidence())` 同形（只在真走到失败时读，#1267）。"""
     text = op["text"] + p.page_evidence() if op.get("evidence") else op["text"]
-    rt.require(False, text)
+    rt.require(False, text)  # pragma: no mutate 语义等价：`ok` 只被 `not ok` 读，None / 0 与 False 同档
 
 
 def _print(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
-    print(op["text"], flush=True)
+    """打一句人话；`focus=true` 把当前前台窗口接在后面（段体里 `print(f"  · 设置页 {p.focus()}")`）。"""
+    text = op["text"] + p.focus() if op.get("focus") else op["text"]
+    print(text, flush=True)
 
 
 def _return(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
@@ -287,8 +334,8 @@ def _if_focus(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
 
 
 def _shell(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
-    """不经门面的读屏命令（`p.d.shell`）：拉起设置页、`input swipe`、`getprop` 这类原样下发。"""
-    p.d.shell(op["command"])
+    """原样下发一条命令（`p.shell`）：拉起设置页、`input swipe`、`getprop` 这类。"""
+    p.shell(op["command"])
 
 
 def _sleep(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
@@ -296,11 +343,11 @@ def _sleep(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
 
 
 def _press(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
-    p.d.press(op["key"])
+    p.press(op["key"])
 
 
 def _app_stop(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
-    p.d.app_stop(op["pkg"])
+    p.app_stop(op["pkg"])
 
 
 def _note_miss(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
@@ -316,7 +363,7 @@ def _require_unlocked(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
         raise RuntimeError(op.get("miss_print", "手机锁屏，请机主解锁"))
 
 
-def _focus_note(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> str | None:
+def _focus_note(op: Mapping, p: Any) -> str | None:
     """`at_focus=true` 时先读一次前台，返回它；不写则返回 None。
 
     老脚本把现场写进 require 的**实参**（`require(cond, f"…；停在 {p.focus()}")`），前台是无论成败
@@ -324,7 +371,7 @@ def _focus_note(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> str | None:
     return p.focus() if op.get("at_focus") else None
 
 
-def _miss_message(op: Mapping, p: Any, g: dict[str, Any], where: str | None = None) -> str:
+def _miss_message(op: Mapping, p: Any, where: str | None = None) -> str:
     """失败文案的两种现场尾巴，与旧脚本两种写法对应。
 
     `evidence=true` 接上 `p.page_evidence()`（`…；+ p.page_evidence()` 同形）；`at_focus` 的读数由
@@ -338,17 +385,22 @@ def _miss_message(op: Mapping, p: Any, g: dict[str, Any], where: str | None = No
 
 
 def _require_tab(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
+    """`settle` 给换页慢的机型留更长的等待：`sig` → `tab` → `settle(sig, n)` 与旧脚本同形，
+    签名在点之前读，点不到时不 settle 直接报。"""
+    before = p.sig() if "settle" in op else None
     result = p.tab(op["name"])
-    where = _focus_note(op, p, rt, g)
+    where = _focus_note(op, p)
     if not result:
-        raise RuntimeError(_miss_message(op, p, g, where))
+        raise RuntimeError(_miss_message(op, p, where))
+    if before is not None:
+        p.settle(before, op["settle"])
 
 
 def _require_go(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
     result = p.go(op["text"], op["expect"])
-    where = _focus_note(op, p, rt, g)
+    where = _focus_note(op, p)
     if not result:
-        raise RuntimeError(_miss_message(op, p, g, where))
+        raise RuntimeError(_miss_message(op, p, where))
 
 
 def _tap(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
@@ -362,6 +414,40 @@ def _tap(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
 
 def _go(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
     p.go(op["text"], op["expect"])
+
+
+def _tap_id(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
+    """按 u2 选择器（资源 id / 文字）直点一个控件：文字点不准时的「按 id 点」（#1362）。
+
+    选择器找不到控件时读屏库抛 not-found，三种收场：`optional` 当没这回事继续走；
+    带 `miss_print` 的段打一句、这一段到此为止（与 `require_entry` 同档）；都不写就照原样上抛，
+    这一段按未完成收场。"""
+    selectors: dict[str, Any] = {}
+    if "resource_id" in op:
+        selectors["resource_id"] = op["resource_id"]
+    if "text" in op:
+        selectors["text"] = op["text"]
+    if not op.get("optional") and "miss_print" not in op:
+        p.tap_id(**selectors)
+        return
+    from fast import u2          # 顶层导入会把 adbutils / uiautomator2 拖进只装载数据的调用方
+    try:
+        p.tap_id(**selectors)
+    except u2.exceptions.UiObjectNotFoundError:
+        if op.get("optional"):
+            return
+        print(op["miss_print"], flush=True)
+        raise _Abort from None
+
+
+def _gesture(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
+    """纯相对坐标手势：两端按屏宽 / 屏高的比例现算（截断取整），下发一条 `input swipe`（#1362）。
+
+    只收比例。按读到的控件位置现算坐标属「坐标算法」，仍在例外 `.py` 里。"""
+    start, end = op["start"], op["end"]
+    x1, y1 = int(p.W * start[0]), int(p.H * start[1])
+    x2, y2 = int(p.W * end[0]), int(p.H * end[1])
+    p.shell(f"input swipe {x1} {y1} {x2} {y2} {op['ms']}")
 
 
 def _dismiss(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
@@ -387,9 +473,9 @@ def _require_tap(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
         if key in op:
             kwargs[key] = op[key]
     result = p.tap(op["text"], **kwargs)
-    where = _focus_note(op, p, rt, g)
+    where = _focus_note(op, p)
     if not result:
-        raise RuntimeError(_miss_message(op, p, g, where))
+        raise RuntimeError(_miss_message(op, p, where))
 
 
 def _close_listed(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
@@ -508,15 +594,15 @@ def _require_expect(op: Mapping, p: Any, rt: Any, g: dict[str, Any]) -> None:
     实参按数据里的形态原样下发（位置 / 关键字不合并）：旧脚本既有
     `p.expect_page("x", 3)` 也有 `p.expect_page("x", timeout=3)`，两条都要逐条对上。"""
     page = p
-    hit = False
+    hit = False  # pragma: no mutate 语义等价：`hit` 只按真假读，None / 0 与 False 同档
     for call in op["calls"]:
         kwargs = {k: _arg(v, p, rt, g) for k, v in call.get("kwargs", {}).items()}
         if page.expect_page(*[_arg(a, p, rt, g) for a in call["args"]], **kwargs):
             hit = True
             break
-    where = _focus_note(op, p, rt, g)
+    where = _focus_note(op, p)
     if not hit:
-        raise RuntimeError(_miss_message(op, p, g, where))
+        raise RuntimeError(_miss_message(op, p, where))
 
 
 _HANDLERS: dict[str, Callable[[Mapping, Any, Any, dict[str, Any]], None]] = {
@@ -557,6 +643,8 @@ _HANDLERS: dict[str, Callable[[Mapping, Any, Any, dict[str, Any]], None]] = {
     "close_listed": _close_listed,
     "require_go": _require_go,
     "tap": _tap,
+    "tap_id": _tap_id,
+    "gesture": _gesture,
     "go": _go,
     "dismiss": _dismiss,
     "skip_in_safe_mode": _skip_in_safe_mode,
@@ -569,4 +657,7 @@ _HANDLERS: dict[str, Callable[[Mapping, Any, Any, dict[str, Any]], None]] = {
     "if_lib_any": _if_lib_any,
     "if_setting": _if_setting,
     "require_expect": _require_expect,
+    "let": _let,
+    "if_var": _if_var,
+    "require_switches": _require_switches,
 }

@@ -7,7 +7,7 @@ build = "PHK110_15.0.0.601(CN01)"
 guard = "guard"
 tail = "tail"
 
-# 家族库按这些常量选走法（#1245），缺省档见 tool/recipe_nav.py：设置页走公开 Intent，
+# 家族库按这些常量选走法（沿用 #1245），缺省档见 recipe_lib/：设置页走公开 Intent，
 # 下拉搜索走 scheme + 落点断言。
 [const]
 OPEN_SETTINGS_STYLE = "intent"
@@ -66,4 +66,5 @@ ops = [
 
 [[segment]]
 name = "浏览器首页"
+# 裁决：缺能力 + 读态早退。改完主页样式要记进 `p.changed` 台账（台账不写进数据），每一步失败都提前 `return False`；只此一台
 code = "step_browser_home"
